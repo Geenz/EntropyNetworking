@@ -22,6 +22,7 @@ add_executable(EntropyNetworkingTests
     ManagerMetricsTests.cpp
     NetworkSessionNackTests.cpp
     NetworkSessionHandshakeTests.cpp
+    NetworkSessionPropertyChannelTests.cpp
     # WebDAVConnectionTests.cpp - REMOVED: WebDAVConnection no longer exists
     WebDAVPropfindParserTests.cpp
     # WebDAVBackendTests.cpp - REMOVED: Used mock WebDAVConnection

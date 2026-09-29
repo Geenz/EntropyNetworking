@@ -241,6 +241,62 @@ Result<void> SessionManager::setEntityDestroyedCallback(const SessionHandle& han
     return Result<void>::ok();
 }
 
+Result<void> SessionManager::setComponentAddedCallback(const SessionHandle& handle, ComponentAddedCallback callback) {
+    if (!validateHandle(handle)) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    uint32_t index = handle.handleIndex();
+    auto& slot = _sessionSlots[index];
+
+    std::lock_guard<std::mutex> lock(slot.mutex);
+
+    if (!slot.session) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Session not initialized");
+    }
+
+    slot.session->setComponentAddedCallback(std::move(callback));
+    return Result<void>::ok();
+}
+
+Result<void> SessionManager::setComponentRemovedCallback(const SessionHandle& handle,
+                                                          ComponentRemovedCallback callback) {
+    if (!validateHandle(handle)) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    uint32_t index = handle.handleIndex();
+    auto& slot = _sessionSlots[index];
+
+    std::lock_guard<std::mutex> lock(slot.mutex);
+
+    if (!slot.session) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Session not initialized");
+    }
+
+    slot.session->setComponentRemovedCallback(std::move(callback));
+    return Result<void>::ok();
+}
+
+Result<void> SessionManager::setCreateNodeResponseCallback(const SessionHandle& handle,
+                                                            CreateNodeResponseCallback callback) {
+    if (!validateHandle(handle)) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    uint32_t index = handle.handleIndex();
+    auto& slot = _sessionSlots[index];
+
+    std::lock_guard<std::mutex> lock(slot.mutex);
+
+    if (!slot.session) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Session not initialized");
+    }
+
+    slot.session->setCreateNodeResponseCallback(std::move(callback));
+    return Result<void>::ok();
+}
+
 Result<void> SessionManager::setPropertyUpdateCallback(const SessionHandle& handle, PropertyUpdateCallback callback) {
     if (!validateHandle(handle)) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
@@ -1297,6 +1353,24 @@ Result<void> SessionManager::sendComponentRemoved(const SessionHandle& handle, u
     }
 
     return slot.session->sendComponentRemoved(entityId, typeHash);
+}
+
+Result<void> SessionManager::sendCreateNodeResponse(const SessionHandle& handle, uint32_t requestId, uint64_t nodeId,
+                                                    bool success, const std::string& errorMessage) {
+    if (!validateHandle(handle)) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    uint32_t index = handle.handleIndex();
+    auto& slot = _sessionSlots[index];
+
+    std::lock_guard<std::mutex> lock(slot.mutex);
+
+    if (!slot.session) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Session not initialized");
+    }
+
+    return slot.session->sendCreateNodeResponse(requestId, nodeId, success, errorMessage);
 }
 
 Result<void> SessionManager::sendPropertyUpdate(const SessionHandle& handle, PropertyHash hash, PropertyType type,

@@ -78,6 +78,9 @@ public:
     using ComponentGroupData = NetworkSession::ComponentGroupData;
     using EntityCreatedCallback = NetworkSession::EntityCreatedCallback;
     using EntityDestroyedCallback = std::function<void(uint64_t entityId)>;
+    using ComponentAddedCallback = NetworkSession::ComponentAddedCallback;
+    using ComponentRemovedCallback = NetworkSession::ComponentRemovedCallback;
+    using CreateNodeResponseCallback = NetworkSession::CreateNodeResponseCallback;
     using PropertyUpdateCallback = std::function<void(const std::vector<uint8_t>& data)>;
     using SceneSnapshotCallback = std::function<void(const std::vector<uint8_t>& data)>;
     using HandshakeCallback = std::function<void(const std::string& clientType, const std::string& clientId)>;
@@ -223,6 +226,30 @@ public:
      * @return Result indicating success or failure
      */
     Result<void> setEntityDestroyedCallback(const SessionHandle& handle, EntityDestroyedCallback callback);
+
+    /**
+     * @brief Sets callback for ComponentAdded messages (a component added to an existing entity)
+     * @param handle Session handle
+     * @param callback Callback function
+     * @return Result indicating success or failure
+     */
+    Result<void> setComponentAddedCallback(const SessionHandle& handle, ComponentAddedCallback callback);
+
+    /**
+     * @brief Sets callback for ComponentRemoved messages
+     * @param handle Session handle
+     * @param callback Callback function
+     * @return Result indicating success or failure
+     */
+    Result<void> setComponentRemovedCallback(const SessionHandle& handle, ComponentRemovedCallback callback);
+
+    /**
+     * @brief Sets callback for CreateNodeResponse messages
+     * @param handle Session handle
+     * @param callback Callback function
+     * @return Result indicating success or failure
+     */
+    Result<void> setCreateNodeResponseCallback(const SessionHandle& handle, CreateNodeResponseCallback callback);
 
     /**
      * @brief Sets callback for PropertyUpdate batches
@@ -764,6 +791,12 @@ public:
      * @brief Sends ComponentRemoved message (called by handle.sendComponentRemoved())
      */
     Result<void> sendComponentRemoved(const SessionHandle& handle, uint64_t entityId, ComponentTypeHash typeHash);
+
+    /**
+     * @brief Sends CreateNodeResponse message (called by handle.sendCreateNodeResponse())
+     */
+    Result<void> sendCreateNodeResponse(const SessionHandle& handle, uint32_t requestId, uint64_t nodeId, bool success,
+                                        const std::string& errorMessage);
 
     /**
      * @brief Sends PropertyUpdate message (called by handle.sendPropertyUpdate())

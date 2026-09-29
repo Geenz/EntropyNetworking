@@ -56,6 +56,15 @@ Result<void> SessionHandle::sendComponentRemoved(uint64_t entityId, ComponentTyp
     return mgr->sendComponentRemoved(*this, entityId, typeHash);
 }
 
+Result<void> SessionHandle::sendCreateNodeResponse(uint32_t requestId, uint64_t nodeId, bool success,
+                                                   const std::string& errorMessage) const {
+    auto* mgr = manager();
+    if (!mgr) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+    return mgr->sendCreateNodeResponse(*this, requestId, nodeId, success, errorMessage);
+}
+
 Result<void> SessionHandle::sendPropertyUpdate(PropertyHash hash, PropertyType type, const PropertyValue& value) const {
     auto* mgr = manager();
     if (!mgr) {

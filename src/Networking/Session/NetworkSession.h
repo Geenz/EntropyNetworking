@@ -97,6 +97,10 @@ public:
         uint64_t entityId, const std::string& appId, const std::string& typeName, uint64_t parentId,
         const std::vector<ComponentGroupData>& components, uint64_t targetSceneId, const std::string& entityName)>;
     using EntityDestroyedCallback = std::function<void(uint64_t entityId)>;
+    using ComponentAddedCallback = std::function<void(uint64_t entityId, const ComponentGroupData& component)>;
+    using ComponentRemovedCallback = std::function<void(uint64_t entityId, ComponentTypeHash typeHash)>;
+    using CreateNodeResponseCallback =
+        std::function<void(uint32_t requestId, uint64_t nodeId, bool success, const std::string& errorMessage)>;
     using PropertyUpdateCallback = std::function<void(const std::vector<uint8_t>& data)>;
     using SceneSnapshotCallback = std::function<void(const std::vector<uint8_t>& data)>;
     using HandshakeCallback = std::function<void(const std::string& clientType, const std::string& clientId)>;
@@ -531,6 +535,8 @@ public:
     Result<void> sendEntityDestroyed(uint64_t entityId);
     Result<void> sendComponentAdded(uint64_t entityId, const ComponentGroupData& component);
     Result<void> sendComponentRemoved(uint64_t entityId, ComponentTypeHash typeHash);
+    Result<void> sendCreateNodeResponse(uint32_t requestId, uint64_t nodeId, bool success,
+                                        const std::string& errorMessage);
     Result<void> sendPropertyUpdate(PropertyHash hash, PropertyType type, const PropertyValue& value);
     Result<void> sendPropertyUpdateBatch(const std::vector<uint8_t>& batchData);
     Result<void> sendSceneSnapshot(const std::vector<uint8_t>& snapshotData);
@@ -805,6 +811,9 @@ public:
     // Message callbacks
     void setEntityCreatedCallback(EntityCreatedCallback callback);
     void setEntityDestroyedCallback(EntityDestroyedCallback callback);
+    void setComponentAddedCallback(ComponentAddedCallback callback);
+    void setComponentRemovedCallback(ComponentRemovedCallback callback);
+    void setCreateNodeResponseCallback(CreateNodeResponseCallback callback);
     void setPropertyUpdateCallback(PropertyUpdateCallback callback);
     void setSceneSnapshotCallback(SceneSnapshotCallback callback);
     void setHandshakeCallback(HandshakeCallback callback);
@@ -1019,6 +1028,9 @@ private:
     // Callbacks
     EntityCreatedCallback _entityCreatedCallback;
     EntityDestroyedCallback _entityDestroyedCallback;
+    ComponentAddedCallback _componentAddedCallback;
+    ComponentRemovedCallback _componentRemovedCallback;
+    CreateNodeResponseCallback _createNodeResponseCallback;
     PropertyUpdateCallback _propertyUpdateCallback;
     SceneSnapshotCallback _sceneSnapshotCallback;
     HandshakeCallback _handshakeCallback;

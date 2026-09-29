@@ -11,6 +11,8 @@
 
 #include <capnp/message.h>
 
+#include <format>
+
 #include "Networking/Protocol/entropy.capnp.h"
 #include "SessionHandle.h"
 #include "SessionManager.h"
@@ -90,6 +92,10 @@ void BatchManager::processBatch() {
         }
         if (_onBatchDropped) {
             _onBatchDropped(dropped);
+        } else {
+            ENTROPY_LOG_WARNING(
+                std::format("BatchManager: dropped a pending batch of {} updates ({} batches already in flight)",
+                            dropped, _pendingBatchCount.load()));
         }
         adjustBatchRate();  // Slow down
         return;

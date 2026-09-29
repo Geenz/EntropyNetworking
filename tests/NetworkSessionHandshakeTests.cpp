@@ -266,6 +266,230 @@ TEST_F(NetworkSessionHandshakeTests, BidirectionalEntityMessagesAfterHandshake) 
     EXPECT_EQ(clientEntityId.load(), 2002u);
 }
 
+// EntityCreated's embedded component properties decode to the same PropertyType the
+// sender registered them with.
+TEST_F(NetworkSessionHandshakeTests, EntityCreatedPropertyTypeRoundTrips) {
+    ASSERT_TRUE(connectSessions());
+
+    std::atomic<bool> received{false};
+    std::atomic<size_t> propertyCount{0};
+    std::atomic<PropertyType> receivedType{PropertyType::Int32};
+
+    serverSession->setEntityCreatedCallback(
+        [&](uint64_t, const std::string&, const std::string&, uint64_t,
+            const std::vector<NetworkSession::ComponentGroupData>& components, uint64_t, const std::string&) {
+            if (!components.empty() && !components[0].properties.empty()) {
+                propertyCount = components[0].properties.size();
+                receivedType = components[0].properties[0].type;
+            }
+            received = true;
+        });
+
+    auto handshakeResult = clientSession->performHandshake("TestClient", "client-001");
+    ASSERT_TRUE(handshakeResult.success());
+
+    for (int i = 0; i < 100 && !clientSession->isHandshakeComplete(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(clientSession->isHandshakeComplete());
+    ASSERT_TRUE(serverSession->isHandshakeComplete());
+
+    NetworkSession::ComponentGroupData component;
+    component.typeHash = ComponentTypeHash{0x1234ULL, 0x5678ULL};
+    component.componentName = "TestComponent";
+    PropertyMetadata prop;
+    prop.hash = PropertyHash{0xCCCCCCCCCCCCCCCCULL, 0xDDDDDDDDDDDDDDDDULL};
+    prop.entityId = 55;
+    prop.componentType = component.typeHash;
+    prop.propertyName = "rotation";
+    prop.type = PropertyType::Quat;
+    prop.registeredAt = 0;
+    component.properties.push_back(prop);
+
+    auto result = clientSession->sendEntityCreated(55, "TestApp", "TestEntity", 0, {component});
+    EXPECT_TRUE(result.success()) << result.errorMessage;
+
+    for (int i = 0; i < 100 && !received.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    ASSERT_TRUE(received.load());
+    ASSERT_EQ(propertyCount.load(), 1u);
+    EXPECT_EQ(receivedType.load(), PropertyType::Quat)
+        << "ENTITY_CREATED decode must produce the same PropertyType the sender registered, via "
+           "fromCapnpPropertyType";
+}
+
+// ComponentAdded round-trips with correct entityId/typeHash/properties and does not
+// fire the error callback: an unhandled message type falls into the dispatch's default
+// case, which logs "Unknown message type" and fires the error callback.
+TEST_F(NetworkSessionHandshakeTests, ComponentAddedRoundTripsWithoutError) {
+    ASSERT_TRUE(connectSessions());
+
+    std::atomic<bool> receivedComponentAdded{false};
+    std::atomic<bool> errorFired{false};
+    std::atomic<uint64_t> receivedEntityId{0};
+    std::atomic<uint64_t> receivedTypeHashHigh{0};
+    std::atomic<uint64_t> receivedTypeHashLow{0};
+    std::atomic<size_t> receivedPropertyCount{0};
+    std::atomic<PropertyType> receivedPropertyType{PropertyType::Int32};
+
+    serverSession->setErrorCallback([&](NetworkError, const std::string&) { errorFired = true; });
+
+    serverSession->setComponentAddedCallback(
+        [&](uint64_t entityId, const NetworkSession::ComponentGroupData& component) {
+            receivedEntityId = entityId;
+            receivedTypeHashHigh = component.typeHash.high;
+            receivedTypeHashLow = component.typeHash.low;
+            receivedPropertyCount = component.properties.size();
+            if (!component.properties.empty()) {
+                receivedPropertyType = component.properties[0].type;
+            }
+            receivedComponentAdded = true;
+        });
+
+    auto handshakeResult = clientSession->performHandshake("TestClient", "client-001");
+    ASSERT_TRUE(handshakeResult.success());
+
+    for (int i = 0; i < 100 && !clientSession->isHandshakeComplete(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(clientSession->isHandshakeComplete());
+    ASSERT_TRUE(serverSession->isHandshakeComplete());
+
+    NetworkSession::ComponentGroupData component;
+    component.typeHash = ComponentTypeHash{0x1111222233334444ULL, 0x5555666677778888ULL};
+    component.componentName = "TestComponent";
+    PropertyMetadata prop;
+    prop.hash = PropertyHash{0xAAAAAAAAAAAAAAAAULL, 0xBBBBBBBBBBBBBBBBULL};
+    prop.entityId = 42;
+    prop.componentType = component.typeHash;
+    prop.propertyName = "value";
+    prop.type = PropertyType::Float32;
+    prop.registeredAt = 0;
+    component.properties.push_back(prop);
+
+    auto result = clientSession->sendComponentAdded(42, component);
+    EXPECT_TRUE(result.success()) << result.errorMessage;
+
+    for (int i = 0; i < 100 && !receivedComponentAdded.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    EXPECT_TRUE(receivedComponentAdded.load()) << "Server should receive ComponentAdded message";
+    EXPECT_EQ(receivedEntityId.load(), 42u);
+    EXPECT_EQ(receivedTypeHashHigh.load(), 0x1111222233334444ULL);
+    EXPECT_EQ(receivedTypeHashLow.load(), 0x5555666677778888ULL);
+    ASSERT_EQ(receivedPropertyCount.load(), 1u);
+    EXPECT_EQ(receivedPropertyType.load(), PropertyType::Float32)
+        << "COMPONENT_ADDED decode must produce the same PropertyType the sender registered, via "
+           "fromCapnpPropertyType";
+
+    // Give any spurious error callback time to fire before asserting it did not.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(errorFired.load()) << "ComponentAdded must not be treated as an unknown message type";
+}
+
+// ComponentRemoved round-trips with correct entityId/typeHash and does not fire the
+// error callback.
+TEST_F(NetworkSessionHandshakeTests, ComponentRemovedRoundTripsWithoutError) {
+    ASSERT_TRUE(connectSessions());
+
+    std::atomic<bool> receivedComponentRemoved{false};
+    std::atomic<bool> errorFired{false};
+    std::atomic<uint64_t> receivedEntityId{0};
+    std::atomic<uint64_t> receivedTypeHashHigh{0};
+    std::atomic<uint64_t> receivedTypeHashLow{0};
+
+    serverSession->setErrorCallback([&](NetworkError, const std::string&) { errorFired = true; });
+
+    serverSession->setComponentRemovedCallback([&](uint64_t entityId, ComponentTypeHash typeHash) {
+        receivedEntityId = entityId;
+        receivedTypeHashHigh = typeHash.high;
+        receivedTypeHashLow = typeHash.low;
+        receivedComponentRemoved = true;
+    });
+
+    auto handshakeResult = clientSession->performHandshake("TestClient", "client-001");
+    ASSERT_TRUE(handshakeResult.success());
+
+    for (int i = 0; i < 100 && !clientSession->isHandshakeComplete(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(clientSession->isHandshakeComplete());
+    ASSERT_TRUE(serverSession->isHandshakeComplete());
+
+    ComponentTypeHash typeHash{0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0000ULL};
+    auto result = clientSession->sendComponentRemoved(77, typeHash);
+    EXPECT_TRUE(result.success()) << result.errorMessage;
+
+    for (int i = 0; i < 100 && !receivedComponentRemoved.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    EXPECT_TRUE(receivedComponentRemoved.load()) << "Server should receive ComponentRemoved message";
+    EXPECT_EQ(receivedEntityId.load(), 77u);
+    EXPECT_EQ(receivedTypeHashHigh.load(), 0x9999AAAABBBBCCCCULL);
+    EXPECT_EQ(receivedTypeHashLow.load(), 0xDDDDEEEEFFFF0000ULL);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(errorFired.load()) << "ComponentRemoved must not be treated as an unknown message type";
+}
+
+// CreateNodeResponse round-trips all four fields and does not fire the error callback.
+TEST_F(NetworkSessionHandshakeTests, CreateNodeResponseRoundTripsWithoutError) {
+    ASSERT_TRUE(connectSessions());
+
+    std::atomic<bool> receivedResponse{false};
+    std::atomic<bool> errorFired{false};
+    std::atomic<uint32_t> receivedRequestId{0};
+    std::atomic<uint64_t> receivedNodeId{0};
+    std::atomic<bool> receivedSuccess{true};
+    std::mutex messageMutex;
+    std::string receivedErrorMessage;
+
+    clientSession->setErrorCallback([&](NetworkError, const std::string&) { errorFired = true; });
+
+    clientSession->setCreateNodeResponseCallback(
+        [&](uint32_t requestId, uint64_t nodeId, bool success, const std::string& errorMessage) {
+            {
+                std::lock_guard<std::mutex> lock(messageMutex);
+                receivedErrorMessage = errorMessage;
+            }
+            receivedRequestId = requestId;
+            receivedNodeId = nodeId;
+            receivedSuccess = success;
+            receivedResponse = true;
+        });
+
+    auto handshakeResult = clientSession->performHandshake("TestClient", "client-001");
+    ASSERT_TRUE(handshakeResult.success());
+
+    for (int i = 0; i < 100 && !clientSession->isHandshakeComplete(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(clientSession->isHandshakeComplete());
+    ASSERT_TRUE(serverSession->isHandshakeComplete());
+
+    auto result = serverSession->sendCreateNodeResponse(0xDEADBEEFu, 0x1122334455667788ULL, false, "boom");
+    EXPECT_TRUE(result.success()) << result.errorMessage;
+
+    // The error callback is checked only after the response callback fired or the bounded wait expired.
+    for (int i = 0; i < 200 && !receivedResponse.load() && !errorFired.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    EXPECT_TRUE(receivedResponse.load()) << "Client should receive CreateNodeResponse message";
+    EXPECT_EQ(receivedRequestId.load(), 0xDEADBEEFu);
+    EXPECT_EQ(receivedNodeId.load(), 0x1122334455667788ULL);
+    EXPECT_FALSE(receivedSuccess.load());
+    {
+        std::lock_guard<std::mutex> lock(messageMutex);
+        EXPECT_EQ(receivedErrorMessage, "boom");
+    }
+    EXPECT_FALSE(errorFired.load()) << "CreateNodeResponse must not be treated as an unknown message type";
+}
+
 // Test: Handshake with protocol version and capabilities
 TEST_F(NetworkSessionHandshakeTests, HandshakeNegotiatesCapabilities) {
     ASSERT_TRUE(connectSessions());

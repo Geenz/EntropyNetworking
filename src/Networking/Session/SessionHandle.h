@@ -172,6 +172,17 @@ public:
     Result<void> sendComponentRemoved(uint64_t entityId, ComponentTypeHash typeHash) const;
 
     /**
+     * @brief Sends CreateNodeResponse answering a create request with the assigned node id
+     * @param requestId Identifier of the request being answered
+     * @param nodeId Id assigned to the created node
+     * @param success Whether the node was created
+     * @param errorMessage Failure reason, empty on success
+     * @return Result indicating success or failure
+     */
+    Result<void> sendCreateNodeResponse(uint32_t requestId, uint64_t nodeId, bool success,
+                                        const std::string& errorMessage) const;
+
+    /**
      * @brief Sends single property update
      *
      * Sends individual property change. For bulk updates, use sendPropertyUpdateBatch().

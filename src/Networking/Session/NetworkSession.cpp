@@ -79,6 +79,9 @@ NetworkSession::~NetworkSession() {
     // Clear all callbacks - safe now that active count is zero
     _entityCreatedCallback = nullptr;
     _entityDestroyedCallback = nullptr;
+    _componentAddedCallback = nullptr;
+    _componentRemovedCallback = nullptr;
+    _createNodeResponseCallback = nullptr;
     _propertyUpdateCallback = nullptr;
     _sceneSnapshotCallback = nullptr;
     _handshakeCallback = nullptr;
@@ -322,6 +325,37 @@ Result<void> NetworkSession::sendComponentRemoved(uint64_t entityId, ComponentTy
         auto th = cr.initTypeHash();
         th.setHigh(typeHash.high);
         th.setLow(typeHash.low);
+
+        auto serialized = serialize(builder);
+        if (serialized.failed()) {
+            return Result<void>::err(serialized.error, serialized.errorMessage);
+        }
+
+        return _connection->send(serialized.value);
+
+    } catch (const std::exception& e) {
+        return Result<void>::err(NetworkError::SerializationFailed, e.what());
+    }
+}
+
+Result<void> NetworkSession::sendCreateNodeResponse(uint32_t requestId, uint64_t nodeId, bool success,
+                                                    const std::string& errorMessage) {
+    if (!_connection || !_connection->isConnected()) {
+        return Result<void>::err(NetworkError::ConnectionClosed, "Not connected");
+    }
+
+    if (!_handshakeComplete) {
+        return Result<void>::err(NetworkError::HandshakeFailed, "Handshake not complete");
+    }
+
+    try {
+        capnp::MallocMessageBuilder builder;
+        auto message = builder.initRoot<Protocol::Message>();
+        auto response = message.initCreateNodeResponse();
+        response.setRequestId(requestId);
+        response.setNodeId(nodeId);
+        response.setSuccess(success);
+        response.setErrorMessage(errorMessage);
 
         auto serialized = serialize(builder);
         if (serialized.failed()) {
@@ -2956,6 +2990,30 @@ void NetworkSession::setEntityDestroyedCallback(EntityDestroyedCallback callback
     _entityDestroyedCallback = std::move(callback);
 }
 
+void NetworkSession::setComponentAddedCallback(ComponentAddedCallback callback) {
+    if (_shuttingDown.load(std::memory_order_acquire)) {
+        return;  // Don't set callbacks during shutdown
+    }
+    std::lock_guard<std::mutex> lock(_mutex);
+    _componentAddedCallback = std::move(callback);
+}
+
+void NetworkSession::setComponentRemovedCallback(ComponentRemovedCallback callback) {
+    if (_shuttingDown.load(std::memory_order_acquire)) {
+        return;  // Don't set callbacks during shutdown
+    }
+    std::lock_guard<std::mutex> lock(_mutex);
+    _componentRemovedCallback = std::move(callback);
+}
+
+void NetworkSession::setCreateNodeResponseCallback(CreateNodeResponseCallback callback) {
+    if (_shuttingDown.load(std::memory_order_acquire)) {
+        return;  // Don't set callbacks during shutdown
+    }
+    std::lock_guard<std::mutex> lock(_mutex);
+    _createNodeResponseCallback = std::move(callback);
+}
+
 void NetworkSession::setPropertyUpdateCallback(PropertyUpdateCallback callback) {
     if (_shuttingDown.load(std::memory_order_acquire)) {
         return;  // Don't set callbacks during shutdown
@@ -3612,6 +3670,9 @@ void NetworkSession::clearCallbacks() {
     std::lock_guard<std::mutex> lock(_mutex);
     _entityCreatedCallback = nullptr;
     _entityDestroyedCallback = nullptr;
+    _componentAddedCallback = nullptr;
+    _componentRemovedCallback = nullptr;
+    _createNodeResponseCallback = nullptr;
     _propertyUpdateCallback = nullptr;
     _sceneSnapshotCallback = nullptr;
     _handshakeCallback = nullptr;
@@ -3938,7 +3999,7 @@ void NetworkSession::handleReceivedMessage(const std::vector<uint8_t>& data) {
                         }
 
                         // Extract property type
-                        metadata.type = static_cast<PropertyType>(prop.getType());
+                        metadata.type = fromCapnpPropertyType(static_cast<uint16_t>(prop.getType()));
 
                         groupData.properties.push_back(std::move(metadata));
                     }
@@ -3968,6 +4029,92 @@ void NetworkSession::handleReceivedMessage(const std::vector<uint8_t>& data) {
                 _activeCallbacks.fetch_add(1, std::memory_order_relaxed);
                 if (!_shuttingDown.load(std::memory_order_acquire) && _entityDestroyedCallback) {
                     _entityDestroyedCallback(entityDestroyed.getEntityId());
+                }
+                _activeCallbacks.fetch_sub(1, std::memory_order_release);
+                break;
+            }
+
+            case Protocol::Message::COMPONENT_ADDED:
+            {
+                auto componentAdded = message.getComponentAdded();
+
+                ComponentGroupData groupData;
+                auto compGroup = componentAdded.getComponent();
+
+                if (compGroup.hasTypeHash()) {
+                    auto thReader = compGroup.getTypeHash();
+                    groupData.typeHash = ComponentTypeHash{thReader.getHigh(), thReader.getLow()};
+                }
+
+                if (compGroup.hasComponentName()) {
+                    groupData.componentName = compGroup.getComponentName().cStr();
+                }
+
+                // Validate component schema if registry is available
+                if (_schemaRegistry && !groupData.typeHash.isNull()) {
+                    if (!_schemaRegistry->isRegistered(groupData.typeHash)) {
+                        handleUnknownSchema(groupData.typeHash);
+                    }
+                }
+
+                auto propsReader = compGroup.getProperties();
+                for (auto prop : propsReader) {
+                    PropertyMetadata metadata;
+
+                    if (prop.hasPropertyHash()) {
+                        auto hashReader = prop.getPropertyHash();
+                        metadata.hash = PropertyHash{hashReader.getHigh(), hashReader.getLow()};
+                    }
+
+                    metadata.entityId = prop.getEntityId();
+                    metadata.componentType = groupData.typeHash;
+
+                    if (prop.hasPropertyName()) {
+                        metadata.propertyName = prop.getPropertyName().cStr();
+                    }
+
+                    metadata.type = fromCapnpPropertyType(static_cast<uint16_t>(prop.getType()));
+
+                    groupData.properties.push_back(std::move(metadata));
+                }
+
+                _activeCallbacks.fetch_add(1, std::memory_order_relaxed);
+                if (!_shuttingDown.load(std::memory_order_acquire) && _componentAddedCallback) {
+                    _componentAddedCallback(componentAdded.getEntityId(), groupData);
+                }
+                _activeCallbacks.fetch_sub(1, std::memory_order_release);
+                break;
+            }
+
+            case Protocol::Message::COMPONENT_REMOVED:
+            {
+                auto componentRemoved = message.getComponentRemoved();
+
+                ComponentTypeHash typeHash;
+                if (componentRemoved.hasTypeHash()) {
+                    auto thReader = componentRemoved.getTypeHash();
+                    typeHash = ComponentTypeHash{thReader.getHigh(), thReader.getLow()};
+                }
+
+                _activeCallbacks.fetch_add(1, std::memory_order_relaxed);
+                if (!_shuttingDown.load(std::memory_order_acquire) && _componentRemovedCallback) {
+                    _componentRemovedCallback(componentRemoved.getEntityId(), typeHash);
+                }
+                _activeCallbacks.fetch_sub(1, std::memory_order_release);
+                break;
+            }
+
+            case Protocol::Message::CREATE_NODE_RESPONSE:
+            {
+                auto createNodeResponse = message.getCreateNodeResponse();
+                std::string errorMessage = createNodeResponse.hasErrorMessage()
+                                               ? std::string(createNodeResponse.getErrorMessage().cStr())
+                                               : std::string();
+
+                _activeCallbacks.fetch_add(1, std::memory_order_relaxed);
+                if (!_shuttingDown.load(std::memory_order_acquire) && _createNodeResponseCallback) {
+                    _createNodeResponseCallback(createNodeResponse.getRequestId(), createNodeResponse.getNodeId(),
+                                                createNodeResponse.getSuccess(), errorMessage);
                 }
                 _activeCallbacks.fetch_sub(1, std::memory_order_release);
                 break;
