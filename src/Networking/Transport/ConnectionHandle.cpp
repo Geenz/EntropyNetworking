@@ -92,13 +92,22 @@ ConnectionType ConnectionHandle::getType() const {
     return mgr->getConnectionType(*this);
 }
 
+std::optional<PeerProcess> ConnectionHandle::getPeerProcess() const {
+    auto* mgr = manager();
+    if (!mgr) {
+        return std::nullopt;
+    }
+
+    return mgr->getPeerProcess(*this);
+}
+
 bool ConnectionHandle::valid() const {
     auto* mgr = manager();
     if (!mgr) return false;
     return mgr->isValidHandle(*this);
 }
 
-void ConnectionHandle::setMessageCallback(std::function<void(const std::vector<uint8_t>&)> callback) noexcept {
+void ConnectionHandle::setMessageCallback(std::function<void(std::vector<uint8_t>)> callback) noexcept {
     auto* mgr = manager();
     if (mgr) {
         mgr->setMessageCallback(*this, std::move(callback));

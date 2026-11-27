@@ -99,7 +99,7 @@ protected:
         clientSession->setupCallbacks();
 
         // Perform handshake
-        auto hsResult = clientSession->performHandshake("sdk", "test-client");
+        auto hsResult = clientSession->performHandshake("sdk", "test-client", std::vector<uint8_t>(16, 0x01));
         if (!hsResult.success()) return false;
 
         for (int i = 0; i < 100 && !serverSession->isHandshakeComplete(); ++i) {

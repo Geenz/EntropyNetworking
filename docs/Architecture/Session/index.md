@@ -12,7 +12,7 @@ The Session Layer is the intelligent core of EntropyNetworking. It sits above th
 
 ### SessionManager
 The `SessionManager` orchestrates the creation and destruction of sessions.
-*   **Factory**: `createSession(connection)`
+*   **Factory**: `createSession(connection)`, then install callbacks and call `startSession(handle)`; received messages are queued until then.
 *   **Callback Router**: Registers protocol-level callbacks (e.g., `setEntityCreatedCallback`) and routes messages to the appropriate `NetworkSession`.
 *   **Lifecycle**: Manages the `ConnectionHandle` and ensures clean session teardown.
 

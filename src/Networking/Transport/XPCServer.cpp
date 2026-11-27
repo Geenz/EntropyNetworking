@@ -164,6 +164,7 @@ void XPCServer::handleNewConnection(xpc_connection_t connection) {
         // xpc_connection_get_pid is not available on iOS — skip PID validation
         ENTROPY_LOG_DEBUG("XPC peer PID validation skipped (iOS)");
 #else
+        // System app peer lookup belongs here too: the audit token, see XPCConnection::getPeerProcess.
         pid_t pid = xpc_connection_get_pid(connection);
         if (!_peerValidator(pid)) {
             // Reject connection

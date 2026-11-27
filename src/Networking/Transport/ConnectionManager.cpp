@@ -49,7 +49,7 @@ ConnectionManager::ConnectionManager(size_t capacity) : _capacity(capacity), _co
 ConnectionManager::~ConnectionManager() {
     // Clear all user callbacks first to prevent new invocations
     for (auto& slot : _connectionSlots) {
-        std::atomic_store(&slot.userMessageCb, std::shared_ptr<std::function<void(const std::vector<uint8_t>&)>>());
+        std::atomic_store(&slot.userMessageCb, std::shared_ptr<NetworkConnection::MessageCallback>());
         std::atomic_store(&slot.userStateCb, std::shared_ptr<std::function<void(ConnectionState)>>());
     }
 
@@ -60,7 +60,33 @@ ConnectionManager::~ConnectionManager() {
             slot.connection->setStateCallback(nullptr);
             slot.connection->setMessageCallback(nullptr);
             slot.connection->disconnect();
+            slot.connection.reset();
         }
+
+        slot.pendingMessages.clear();
+        releasePendingReceiveBytes(slot.pendingMessageBytes);
+    }
+}
+
+bool ConnectionManager::tryReservePendingReceiveBytes(size_t bytes) noexcept {
+    if (bytes > MAX_TOTAL_PENDING_RECEIVE_BYTES) {
+        return false;
+    }
+
+    size_t pendingBytes = sPendingReceiveBytes.load(std::memory_order_relaxed);
+    while (pendingBytes <= MAX_TOTAL_PENDING_RECEIVE_BYTES - bytes) {
+        if (sPendingReceiveBytes.compare_exchange_weak(pendingBytes, pendingBytes + bytes,
+                                                      std::memory_order_relaxed)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void ConnectionManager::releasePendingReceiveBytes(size_t bytes) noexcept {
+    if (bytes != 0) {
+        sPendingReceiveBytes.fetch_sub(bytes, std::memory_order_relaxed);
     }
 }
 
@@ -89,18 +115,20 @@ uint32_t ConnectionManager::allocateSlot() {
 void ConnectionManager::returnSlotToFreeList(uint32_t index) {
     auto& slot = _connectionSlots[index];
 
-    // Increment generation
-    slot.generation.fetch_add(1, std::memory_order_acq_rel);
-
-    // Clear user callbacks BEFORE destroying connection to prevent race with in-flight callbacks
-    std::atomic_store(&slot.userMessageCb, std::shared_ptr<std::function<void(const std::vector<uint8_t>&)>>());
-    std::atomic_store(&slot.userStateCb, std::shared_ptr<std::function<void(ConnectionState)>>());
-
-    // Clear pending message queue
+    std::shared_ptr<NetworkConnection::MessageCallback> userCallback;
+    std::shared_ptr<NetworkConnection::MessageCallback> pendingCallback;
     {
         std::lock_guard<std::mutex> lock(slot.pendingMsgMutex);
+        slot.generation.fetch_add(1, std::memory_order_acq_rel);
+        userCallback = std::atomic_exchange(&slot.userMessageCb, std::shared_ptr<NetworkConnection::MessageCallback>());
         slot.pendingMessages.clear();
+        releasePendingReceiveBytes(slot.pendingMessageBytes);
+        slot.pendingMessageBytes = 0;
+        pendingCallback = std::move(slot.pendingMessageCb);
+        slot.pendingArrivalsDuringDrain.reset();
     }
+
+    std::atomic_store(&slot.userStateCb, std::shared_ptr<std::function<void(ConnectionState)>>());
 
     // Clear backend callbacks to break captures into this manager
     if (slot.connection) {
@@ -308,24 +336,8 @@ ConnectionHandle ConnectionManager::adoptConnection(std::unique_ptr<NetworkConne
     });
 
     // Manager-owned message callback: queue if no user callback, else fan out
-    slot.connection->setMessageCallback([this, index, gen = generation](const std::vector<uint8_t>& data) noexcept {
-        // Generation guard: ignore callbacks for recycled slots
-        if (_connectionSlots[index].generation.load(std::memory_order_acquire) != gen) {
-            return;
-        }
-        _metrics.totalBytesReceived.fetch_add(data.size(), std::memory_order_relaxed);
-        _metrics.totalMessagesReceived.fetch_add(1, std::memory_order_relaxed);
-
-        auto cbptr = std::atomic_load(&_connectionSlots[index].userMessageCb);
-        if (cbptr && *cbptr) {
-            // Hot path: callback set, invoke directly
-            (*cbptr)(data);
-        } else {
-            // Cold path: no callback yet, queue for later drain
-            // TODO(future): Add optional message type filter here for memory efficiency
-            std::lock_guard<std::mutex> lock(_connectionSlots[index].pendingMsgMutex);
-            _connectionSlots[index].pendingMessages.push_back(data);
-        }
+    slot.connection->setMessageCallback([this, index, generation](std::vector<uint8_t> data) noexcept {
+        handleMessageReceived(index, generation, std::move(data));
     });
 
     // Take and publish current state snapshot after wiring callbacks to avoid races
@@ -393,24 +405,8 @@ Result<void> ConnectionManager::connect(const ConnectionHandle& handle) {
         }
     });
 
-    slot.connection->setMessageCallback([this, index, gen = generation](const std::vector<uint8_t>& data) noexcept {
-        // Generation guard: ignore callbacks for recycled slots
-        if (_connectionSlots[index].generation.load(std::memory_order_acquire) != gen) {
-            return;
-        }
-        _metrics.totalBytesReceived.fetch_add(data.size(), std::memory_order_relaxed);
-        _metrics.totalMessagesReceived.fetch_add(1, std::memory_order_relaxed);
-
-        auto cbptr = std::atomic_load(&_connectionSlots[index].userMessageCb);
-        if (cbptr && *cbptr) {
-            // Hot path: callback set, invoke directly
-            (*cbptr)(data);
-        } else {
-            // Cold path: no callback yet, queue for later drain
-            // TODO(future): Add optional message type filter here for memory efficiency
-            std::lock_guard<std::mutex> lock(_connectionSlots[index].pendingMsgMutex);
-            _connectionSlots[index].pendingMessages.push_back(data);
-        }
+    slot.connection->setMessageCallback([this, index, generation](std::vector<uint8_t> data) noexcept {
+        handleMessageReceived(index, generation, std::move(data));
     });
 
     // Now that callbacks are registered, initiate the connection
@@ -547,6 +543,21 @@ ConnectionStats ConnectionManager::getStats(const ConnectionHandle& handle) cons
     return slot.connection->getStats();
 }
 
+std::optional<PeerProcess> ConnectionManager::getPeerProcess(const ConnectionHandle& handle) const {
+    if (!validateHandle(handle)) {
+        return std::nullopt;
+    }
+
+    uint32_t index = handle.handleIndex();
+    auto& slot = _connectionSlots[index];
+
+    if (!slot.connection) {
+        return std::nullopt;
+    }
+
+    return slot.connection->getPeerProcess();
+}
+
 ConnectionType ConnectionManager::getConnectionType(const ConnectionHandle& handle) const {
     if (!validateHandle(handle)) return ConnectionType::Local;
 
@@ -561,33 +572,114 @@ NetworkConnection* ConnectionManager::getConnectionPointer(const ConnectionHandl
     return _connectionSlots[index].connection.get();
 }
 
-void ConnectionManager::setMessageCallback(const ConnectionHandle& handle,
-                                           std::function<void(const std::vector<uint8_t>&)> callback) noexcept {
-    if (!validateHandle(handle)) return;
-
-    uint32_t index = handle.handleIndex();
-    auto& slot = _connectionSlots[index];
-
-    // Drain pending messages BEFORE setting callback to ensure ordering
-    // This implements the late-subscriber pattern: new callbacks receive buffered history
-    std::vector<std::vector<uint8_t>> toDeliver;
-    {
-        std::lock_guard<std::mutex> lock(slot.pendingMsgMutex);
-        toDeliver = std::move(slot.pendingMessages);
-        slot.pendingMessages.clear();
+void ConnectionManager::handleMessageReceived(uint32_t index, uint32_t generation, std::vector<uint8_t> data) noexcept {
+    auto& messageSlot = _connectionSlots[index];
+    auto callback = std::atomic_load(&messageSlot.userMessageCb);
+    if (messageSlot.generation.load(std::memory_order_acquire) != generation) {
+        return;
     }
 
-    // Set the callback
-    auto sp = std::make_shared<std::function<void(const std::vector<uint8_t>&)>>(std::move(callback));
-    std::atomic_store(&slot.userMessageCb, std::move(sp));
+    _metrics.totalBytesReceived.fetch_add(data.size(), std::memory_order_relaxed);
+    _metrics.totalMessagesReceived.fetch_add(1, std::memory_order_relaxed);
 
-    // Now deliver queued messages (callback is set, so new messages go direct)
-    // TODO(future): For event sourcing, also persist toDeliver to replay log
-    auto cbptr = std::atomic_load(&slot.userMessageCb);
-    if (cbptr && *cbptr) {
-        for (const auto& msg : toDeliver) {
-            (*cbptr)(msg);
+    if (!callback) {
+        std::lock_guard<std::mutex> lock(messageSlot.pendingMsgMutex);
+        if (messageSlot.generation.load(std::memory_order_acquire) != generation) {
+            return;
         }
+
+        callback = std::atomic_load(&messageSlot.userMessageCb);
+        if (!callback) {
+            const size_t capacity = data.capacity();
+            if (messageSlot.pendingMessages.size() >= MAX_PENDING_MESSAGES ||
+                messageSlot.pendingArrivalsDuringDrain == MAX_PENDING_MESSAGES || capacity > MAX_PENDING_BYTES ||
+                messageSlot.pendingMessageBytes > MAX_PENDING_BYTES - capacity) {
+                return;
+            }
+
+            messageSlot.pendingMessages.push_back(std::move(data));
+            if (!tryReservePendingReceiveBytes(capacity)) {
+                messageSlot.pendingMessages.pop_back();
+                return;
+            }
+
+            messageSlot.pendingMessageBytes += capacity;
+            if (messageSlot.pendingArrivalsDuringDrain) {
+                ++*messageSlot.pendingArrivalsDuringDrain;
+            }
+
+            return;
+        }
+    }
+
+    (*callback)(std::move(data));
+}
+
+void ConnectionManager::setMessageCallback(const ConnectionHandle& handle,
+                                           NetworkConnection::MessageCallback callback) noexcept {
+    if (!validateHandle(handle)) {
+        return;
+    }
+
+    auto& slot = _connectionSlots[handle.handleIndex()];
+    const uint32_t generation = handle.handleGeneration();
+    std::shared_ptr<NetworkConnection::MessageCallback> newCallback;
+    if (callback) {
+        newCallback = std::make_shared<NetworkConnection::MessageCallback>(std::move(callback));
+    }
+
+    std::shared_ptr<NetworkConnection::MessageCallback> previousCallback;
+    {
+        std::lock_guard<std::mutex> lock(slot.pendingMsgMutex);
+        if (slot.generation.load(std::memory_order_acquire) != generation) {
+            return;
+        }
+
+        if (!newCallback) {
+            slot.pendingMessages.clear();
+            releasePendingReceiveBytes(slot.pendingMessageBytes);
+            slot.pendingMessageBytes = 0;
+        }
+
+        if (slot.pendingArrivalsDuringDrain) {
+            previousCallback = std::move(slot.pendingMessageCb);
+            slot.pendingMessageCb = std::move(newCallback);
+            return;
+        }
+
+        if (slot.pendingMessages.empty()) {
+            previousCallback = std::atomic_exchange(&slot.userMessageCb, std::move(newCallback));
+            return;
+        }
+
+        slot.pendingMessageCb = std::move(newCallback);
+        slot.pendingArrivalsDuringDrain = 0;
+    }
+
+    for (;;) {
+        std::shared_ptr<NetworkConnection::MessageCallback> pendingCallback;
+        std::vector<uint8_t> message;
+        {
+            std::lock_guard<std::mutex> lock(slot.pendingMsgMutex);
+            if (slot.generation.load(std::memory_order_acquire) != generation) {
+                return;
+            }
+
+            if (slot.pendingMessages.empty() || !slot.pendingMessageCb) {
+                std::atomic_store(&slot.userMessageCb, std::move(slot.pendingMessageCb));
+                slot.pendingArrivalsDuringDrain.reset();
+                return;
+            }
+
+            pendingCallback = slot.pendingMessageCb;
+            const size_t capacity = slot.pendingMessages.front().capacity();
+            message = std::move(slot.pendingMessages.front());
+            slot.pendingMessages.erase(slot.pendingMessages.begin());
+            slot.pendingMessageBytes -= capacity;
+            releasePendingReceiveBytes(capacity);
+        }
+
+        (*pendingCallback)(std::move(message));
     }
 }
 

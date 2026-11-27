@@ -10,19 +10,27 @@
 #pragma once
 
 #include <EntropyCore.h>
+#include <Spatial/TrackableDefinition.h>
+#include <capnp/any.h>
 
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <compare>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <string_view>
 #include <thread>
+#include <variant>
+#include <vector>
 
 #include "../Core/ComponentSchemaRegistry.h"
 #include "../Core/ErrorCodes.h"
@@ -31,6 +39,7 @@
 #include "../Core/SchemaNackPolicy.h"
 #include "../Core/SchemaNackTracker.h"
 #include "../Protocol/MessageSerializer.h"
+#include "../Protocol/SessionProtocolCodec.h"
 #include "../Transport/NetworkConnection.h"
 
 namespace EntropyEngine::Networking
@@ -82,6 +91,82 @@ public:
         PropertyType type = PropertyType::Int32;  // Property type (default to Int32)
     };
 
+    /// An immutable app payload. Copying this handle retains its backing frame;
+    /// clearing the last handle releases the frame's receive-budget reservation.
+    class ContractPayload {
+    public:
+        ContractPayload() = default;
+        ContractPayload(std::vector<uint8_t> bytes);
+        ContractPayload(std::initializer_list<uint8_t> bytes) : ContractPayload(std::vector<uint8_t>(bytes)) {}
+
+        const uint8_t* data() const {
+            return _data.get();
+        }
+        size_t size() const {
+            return _data ? _size : 0;
+        }
+        bool empty() const {
+            return size() == 0;
+        }
+        const uint8_t* begin() const {
+            return data();
+        }
+        const uint8_t* end() const {
+            return empty() ? data() : data() + _size;
+        }
+        const uint8_t& operator[](size_t index) const {
+            return data()[index];
+        }
+        void clear() {
+            _data.reset();
+        }
+        /// Detach just the payload for mutation or long-lived storage.
+        [[nodiscard]] std::vector<uint8_t> copyBytes() const {
+            return std::vector<uint8_t>(begin(), end());
+        }
+        bool operator==(const ContractPayload& other) const;
+        bool operator==(const std::vector<uint8_t>& other) const;
+
+    private:
+        friend class NetworkSession;
+        ContractPayload(const std::shared_ptr<const void>& owner, std::span<const uint8_t> bytes);
+        std::shared_ptr<const uint8_t> _data;
+        size_t _size = 0;
+    };
+
+    struct VisitCommandBinding {
+        uint64_t operationId = 0;
+        ContractPayload payload;
+        std::string permission;
+        bool operator==(const VisitCommandBinding&) const = default;
+    };
+
+    struct VisitCommandTarget {
+        std::string origin;
+        std::string appId;
+        std::string schemaDigest;
+        std::string resource;
+        std::string audience;
+        uint64_t stateOperationId = 0;
+        uint64_t nativeId = 0;
+        uint64_t publicationGeneration = 0;
+        std::array<uint8_t, 16> entityUuid{};
+        std::vector<VisitCommandBinding> commands;
+        bool operator==(const VisitCommandTarget&) const = default;
+    };
+
+    struct PortalAssetShare {
+        std::string origin;
+        std::string appId;
+        std::string schemaDigest;
+        std::string resource;
+        std::string audience;
+        uint64_t operationId = 0;
+        std::vector<uint16_t> field;
+        uint64_t publicationGeneration = 0;
+        auto operator<=>(const PortalAssetShare&) const = default;
+    };
+
     /**
      * Component group data for wire protocol - groups properties under a component.
      */
@@ -90,20 +175,325 @@ public:
         ComponentTypeHash typeHash;                // ComponentTypeHash
         std::string componentName;                 // Human-readable name (e.g., "Transform")
         std::vector<PropertyMetadata> properties;  // Properties within this component
+        std::optional<PortalAssetShare> assetShare;
+        std::optional<VisitCommandTarget> commandTarget;
+    };
+
+    enum class ActionKind : uint8_t
+    {
+        SetProperty,
+        DestroyEntity,
+        AddComponent,
+        RemoveComponent
+    };
+
+    enum class ActionResult : uint8_t
+    {
+        Accepted,
+        Lost,
+        Rejected,
+        Refused,
+        NeverArrived,
+        Pending
+    };
+
+    /// Destroy keys use a zero property hash.
+    struct ActionKey {
+        ActionKind kind = ActionKind::SetProperty;
+        uint64_t entityId = 0;
+        PropertyHash propertyHash;
+        ComponentTypeHash componentTypeHash;
+
+        bool operator==(const ActionKey&) const = default;
+    };
+
+    struct ActionKeyHash {
+        size_t operator()(const ActionKey& key) const noexcept;
+    };
+
+    struct ActionOutcomeData
+    {
+        uint64_t actionNumber = 0;
+        bool ownAction = false;
+        ActionKind kind = ActionKind::SetProperty;
+        uint64_t entityId = 0;
+        PropertyHash propertyHash;
+        ActionResult result = ActionResult::Accepted;
+        uint64_t revision = 0;
+        bool hasValue = false;
+        PropertyType expectedType = PropertyType::Int32;
+        PropertyValue value;
+        ComponentTypeHash componentTypeHash;
+        bool hasComponentPresence = false;
+        bool componentPresent = false;
+    };
+
+    struct ActionStatusRequestData
+    {
+        uint64_t actionNumber = 0;
+        ActionKind kind = ActionKind::SetProperty;
+        uint64_t entityId = 0;
+        PropertyHash propertyHash;
+        ComponentTypeHash componentTypeHash;
+    };
+
+    struct VoteRequestData
+    {
+        uint64_t voteId = 0;
+        ActionKind kind = ActionKind::SetProperty;
+        uint64_t entityId = 0;
+        PropertyHash propertyHash;
+        uint64_t revision = 0;
+    };
+
+    struct PropertyRevisionData
+    {
+        PropertyHash propertyHash;
+        uint64_t revision = 0;
     };
 
     // Message type callbacks
     using EntityCreatedCallback = std::function<void(
         uint64_t entityId, const std::string& appId, const std::string& typeName, uint64_t parentId,
-        const std::vector<ComponentGroupData>& components, uint64_t targetSceneId, const std::string& entityName)>;
-    using EntityDestroyedCallback = std::function<void(uint64_t entityId)>;
+        const std::vector<ComponentGroupData>& components, uint64_t targetSceneId, const std::string& entityName,
+        const std::string& entityUuid)>;
+    using EntityDestroyedCallback = std::function<void(uint64_t entityId, uint64_t actionNumber)>;
     using ComponentAddedCallback = std::function<void(uint64_t entityId, const ComponentGroupData& component)>;
     using ComponentRemovedCallback = std::function<void(uint64_t entityId, ComponentTypeHash typeHash)>;
+    using ComponentAddedRequestCallback = std::function<void(uint64_t, const ComponentGroupData&, uint64_t)>;
+    using ComponentAddedStateCallback = std::function<void(uint64_t, const ComponentGroupData&, uint64_t)>;
+    using ComponentRemovedRequestCallback = std::function<void(uint64_t, ComponentTypeHash, uint64_t)>;
+    using ComponentRemovedStateCallback = std::function<void(uint64_t, ComponentTypeHash, uint64_t)>;
     using CreateNodeResponseCallback =
-        std::function<void(uint32_t requestId, uint64_t nodeId, bool success, const std::string& errorMessage)>;
+        std::function<void(uint32_t requestId, uint64_t nodeId, bool success, const std::string& errorMessage,
+                           const std::string& entityUuid)>;
     using PropertyUpdateCallback = std::function<void(const std::vector<uint8_t>& data)>;
+    using PropertyUpdateReaderCallback = std::function<void(capnp::AnyStruct::Reader batch)>;
     using SceneSnapshotCallback = std::function<void(const std::vector<uint8_t>& data)>;
-    using HandshakeCallback = std::function<void(const std::string& clientType, const std::string& clientId)>;
+    using HandshakeCallback = std::function<void(const std::string& clientType, const std::string& clientId,
+                                                 const std::vector<uint8_t>& launchId,
+                                                 const std::vector<uint8_t>& instanceToken,
+                                                 const std::string& manifest)>;
+
+    struct HandshakeExchangeContext {
+        bool serverSide = false;
+        std::string clientType;
+        std::string clientId;
+        std::vector<uint8_t> launchId;
+        std::vector<uint8_t> instanceToken;
+        std::string manifest;
+        std::string coreDescriptorDigest;
+        std::array<uint8_t, 32> channelBinding{};
+    };
+
+    struct HandshakeExchangeStep {
+        std::vector<uint8_t> reply;
+        bool complete = false;
+        bool pairedPortal = false;
+        bool canvasVisit = false;
+    };
+
+    using HandshakeExchangeHandler =
+        std::function<Result<HandshakeExchangeStep>(std::span<const uint8_t>, const HandshakeExchangeContext&)>;
+    using HandshakeAdmissionCallback = std::function<Result<void>(const HandshakeExchangeContext&)>;
+
+    struct ContractStateSnapshot {
+        uint64_t operationId = 0;
+        std::string resource;
+        std::string audience;
+        ContractPayload payload;
+        bool removed = false;
+        uint64_t streamGeneration = 0;
+        uint64_t revision = 0;
+    };
+    enum class ContractStateStreamKind { Renew, Baseline, Upsert, Remove, Withdraw };
+    struct ContractRelayBinding {
+        std::string origin;
+        std::string broadcaster;
+        std::string destination;
+        std::vector<uint8_t> challenge;
+        std::vector<uint8_t> signature;
+        uint64_t expiresAtUnixMs = 0;
+        std::vector<std::vector<uint16_t>> fields{};
+    };
+    struct ContractStateStreamFrame {
+        ContractStateSnapshot state;
+        ContractStateStreamKind kind = ContractStateStreamKind::Renew;
+        uint64_t generation = 0;
+        uint64_t revision = 0;
+        uint64_t requestId = 0;
+        std::optional<ContractRelayBinding> relay = std::nullopt;
+    };
+    using ContractStateStreamCallback = std::function<void(ContractStateStreamFrame)>;
+
+    enum class InputMethod : uint16_t { Unspecified, Mouse, Touch, Pen, Hand, Keyboard, Controller };
+    enum class InputButton : uint16_t { Primary = 1, Secondary = 2, Auxiliary = 4 };
+    enum class InputModifier : uint16_t { Shift = 1, Control = 2, Alt = 4, Meta = 8 };
+    enum class InputKind : uint16_t { Activation, Movement, Controller, Gaze };
+    enum class InputPhase : uint16_t { None, Entered, Moved, Exited };
+    static constexpr size_t INPUT_KIND_COUNT = static_cast<size_t>(InputKind::Gaze) + 1;
+    static constexpr uint32_t INPUT_SAMPLE_LIFETIME_MS = 2000;
+    static constexpr uint32_t INPUT_MOVEMENT_LIFETIME_MS = INPUT_SAMPLE_LIFETIME_MS;
+
+    [[nodiscard]] static constexpr bool isContinuousInput(InputKind kind) {
+        return kind == InputKind::Movement || kind == InputKind::Controller || kind == InputKind::Gaze;
+    }
+
+    struct InputState {
+        // A hit point in the published target's local frame at the time of input.
+        std::optional<glm::vec3> position;
+        std::optional<InputButton> changedButton;
+        // An absent set is undisclosed or unavailable. A present zero is a known empty set.
+        std::optional<uint16_t> buttons;
+        std::optional<uint16_t> modifiers;
+        InputMethod method = InputMethod::Unspecified;
+        InputPhase phase = InputPhase::None;
+        // The normalized right trigger, including zero on release.
+        std::optional<float> rightTrigger;
+
+        bool operator==(const InputState&) const = default;
+    };
+    [[nodiscard]] static bool isActivationPermission(std::string_view appId, std::string_view permission);
+    [[nodiscard]] static bool isMovementPermission(std::string_view appId, std::string_view permission);
+    [[nodiscard]] static bool isControllerPermission(std::string_view appId, std::string_view permission);
+    [[nodiscard]] static bool isGazePermission(std::string_view appId, std::string_view permission);
+
+    enum class ContractCommandActor { App, Visitor };
+    enum class ContractCommandKind { Call, Invoke, Reply, GrantInput, RevokeInput };
+    enum class ContractCommandStatus { Pending, Applied, Denied, Unavailable, Conflict, Throttled, InputPermissionRequired };
+    struct ContractCommandFrame {
+        ContractCommandKind kind = ContractCommandKind::Call;
+        ContractCommandStatus status = ContractCommandStatus::Pending;
+        uint64_t requestId = 0;
+        uint64_t operationId = 0;
+        std::string targetCanvas;
+        std::string targetApp;
+        std::string schemaDigest;
+        std::string resource;
+        std::string audience;
+        std::string originCanvas;
+        std::string callerApp;
+        std::string callerPrincipal;
+        std::string callerInstance;
+        ContractPayload payload;
+        std::string callerDigest;
+        std::vector<uint8_t> callerSignature;
+        std::string callerPublisher;
+        uint32_t retryAfterMs = 0;
+        uint64_t expiresAtUnixMs = defaultExpiryUnixMs();
+
+        ContractCommandActor actor = ContractCommandActor::App;
+        uint64_t stateOperationId = 0;
+        uint64_t nativeId = 0;
+        uint64_t publicationGeneration = 0;
+        std::array<uint8_t, 16> entityUuid{};
+        std::optional<InputState> input = std::nullopt;
+        uint64_t inputGrantId = 0;
+        InputKind inputKind = InputKind::Activation;
+
+        static uint64_t defaultExpiryUnixMs();
+    };
+    using ContractCommandCallback = std::function<void(ContractCommandFrame)>;
+
+    struct ContractAssetRequest {
+        uint64_t requestId;
+        uint64_t operationId;
+        std::string resource;
+        std::string audience;
+        std::vector<uint16_t> field;
+        std::array<uint8_t, 32> assetId;
+        uint64_t offset;
+    };
+    static constexpr size_t CONTRACT_ASSET_RANGE_BYTES = 64 * 1024;
+    struct ContractAssetResponse {
+        uint64_t requestId;
+        bool found;
+        uint64_t totalSize;
+        std::vector<uint8_t> data;
+    };
+    using ContractAssetRequestCallback = std::function<void(ContractAssetRequest)>;
+    using ContractAssetResponseCallback = std::function<void(ContractAssetResponse)>;
+
+    struct PortalAssetRangeRequest {
+        PortalAssetShare share;
+        std::array<uint8_t, 32> assetId{};
+        uint64_t requestId = 0;
+        uint64_t offset = 0;
+        bool byId = false;
+    };
+
+    using PortalAssetRangeRequestCallback = std::function<void(PortalAssetRangeRequest)>;
+    using PortalAssetRangeResponseCallback = ContractAssetResponseCallback;
+    static constexpr size_t MAX_VISIT_VENUE_ID_BYTES = 256;
+    [[nodiscard]] static bool isValidVisitVenueId(std::string_view venueId);
+    using VisitRequestCallback = std::function<void(uint64_t, const std::string&)>;
+    using VisitResultCallback = std::function<void(uint64_t, const std::string&, bool, const std::string&)>;
+
+    struct VisitSceneScope {
+        std::string appId;
+        uint64_t operationId = 0;
+        std::string resource;
+        std::string audience;
+        auto operator<=>(const VisitSceneScope&) const = default;
+    };
+
+    struct VisitSceneRequest {
+        VisitSceneScope scope;
+        uint64_t requestId = 0;
+    };
+
+    struct VisitSceneSnapshot {
+        VisitSceneScope scope;
+        uint64_t requestId = 0;
+        uint64_t revision = 0;
+        bool removed = false;
+        std::string schemaDigest;
+        std::string permission;
+        uint64_t nativeId = 0;
+        std::array<uint8_t, 16> uuid{};
+        std::string label;
+        std::array<float, 3> translation{};
+        std::array<float, 4> rotation{0, 0, 0, 1};
+        std::array<float, 3> scale{1, 1, 1};
+        std::optional<std::array<uint8_t, 32>> mesh;
+        std::vector<uint16_t> meshField;
+        uint64_t publicationGeneration = 0;
+        std::vector<VisitCommandBinding> commands{};
+        bool operator==(const VisitSceneSnapshot&) const = default;
+    };
+
+    struct VisitScenePublication {
+        uint64_t nativeId = 0;
+        uint64_t operationId = 0;
+        std::string resource;
+        std::string audience;
+        bool removed = false;
+        std::vector<uint16_t> meshField;
+        std::vector<VisitCommandBinding> commands{};
+    };
+
+    using VisitSceneRequestCallback = std::function<void(VisitSceneRequest)>;
+    using VisitSceneSnapshotCallback = std::function<void(VisitSceneSnapshot)>;
+    using VisitScenePublicationCallback = std::function<void(VisitScenePublication)>;
+
+    class ContractStateAccumulator {
+    public:
+        using SnapshotPtr = std::shared_ptr<const ContractStateSnapshot>;
+
+        [[nodiscard]] Result<void> stage(ContractStateSnapshot snapshot);
+        [[nodiscard]] bool empty() const;
+        [[nodiscard]] bool contains(uint64_t operationId, std::string_view resource, std::string_view audience) const;
+        [[nodiscard]] SnapshotPtr takeNext();
+        [[nodiscard]] const std::deque<SnapshotPtr>& pending() const;
+        void erase(const SnapshotPtr& snapshot);
+        void clear();
+
+    private:
+        std::deque<SnapshotPtr> _pending;
+        size_t _payloadBytes = 0;
+    };
+
+    using ContractStateSnapshotCallback = std::function<void(ContractStateSnapshot)>;
     using ErrorCallback = std::function<void(NetworkError error, const std::string& message)>;
     using HeartbeatCallback = std::function<void(uint64_t timestamp)>;
     using HeartbeatResponseCallback = std::function<void(uint64_t clientTimestamp, uint64_t serverTime)>;
@@ -176,7 +566,7 @@ public:
         std::optional<TextureMetadataData> textureMetadata;
     };
 
-    // Asset entry data structure (mirrors AssetEntry in entropy.capnp)
+    // Asset entry data structure (mirrors AssetEntry in PlatformTypes.capnp)
     struct AssetEntryData
     {
         std::array<uint8_t, 32> id{};
@@ -315,6 +705,82 @@ public:
         std::function<void(bool success, uint64_t sceneId, const std::string& errorMessage)>;
     using DestroySceneCallback = std::function<void(uint64_t sceneId)>;
     using DestroySceneResponseCallback = std::function<void(bool success, const std::string& errorMessage)>;
+
+    /// @brief Who started a session; every session is User today.
+    enum class Launcher : uint8_t
+    {
+        User,
+        System
+    };
+
+    /// @brief One connected session as listed to a system app.
+    struct SessionInfoData
+    {
+        uint64_t sessionId = 0;
+        std::string appId;
+        std::string appKind;
+        bool isLocal = false;
+        uint64_t connectedAtUnixMs = 0;
+        std::string name;
+        std::string developer;
+        std::string version;
+        bool isSigned = false;
+        bool manifestValid = false;
+        Launcher launcher = Launcher::User;
+        std::string location;
+        float cpuPercent = 0.0f;
+        uint64_t memoryBytes = 0;
+        bool statsAvailable = false;
+        uint64_t entityCount = 0;
+    };
+
+    /// @brief The canvas process's own CPU and memory, sent with a list apps answer.
+    struct CanvasStatsData
+    {
+        float cpuPercent = 0.0f;
+        uint64_t memoryBytes = 0;
+        bool statsAvailable = false;
+    };
+
+    /// @brief One scene no connected session owns.
+    struct SceneInfoData
+    {
+        uint64_t sceneId = 0;
+        std::string name;
+        uint64_t entityCount = 0;
+        uint64_t assetBytes = 0;
+        uint64_t triangleCount = 0;
+    };
+
+    /// @brief One canvas log line.
+    struct LogEntryData
+    {
+        uint8_t level = 0;
+        std::string category;
+        std::string message;
+        uint64_t timestampUnixMs = 0;
+    };
+
+    using ListAppsCallback = std::function<void()>;
+    using ListAppsResponseCallback = std::function<void(bool success, const std::vector<SessionInfoData>& sessions,
+                                                        const CanvasStatsData& canvas, const std::string& errorMessage)>;
+    using ListClientsCallback = std::function<void()>;
+    using ListClientsResponseCallback =
+        std::function<void(bool success, const std::vector<SessionInfoData>& sessions, const std::string& errorMessage)>;
+    using DisconnectSessionCallback = std::function<void(uint64_t targetSessionId)>;
+    using DisconnectSessionResponseCallback = std::function<void(bool success, const std::string& errorMessage)>;
+    using SessionConnectedCallback = std::function<void(const SessionInfoData& session, bool isPortal)>;
+    using SessionDisconnectedCallback = std::function<void(const SessionInfoData& session, bool isPortal)>;
+    using ListScenesCallback = std::function<void()>;
+    using ListScenesResponseCallback =
+        std::function<void(bool success, const std::vector<SceneInfoData>& scenes, const std::string& errorMessage)>;
+    using SubscribeLogsCallback = std::function<void()>;
+    using SubscribeLogsResponseCallback = std::function<void(bool success, const std::string& errorMessage)>;
+    using LogEntriesCallback = std::function<void(const std::vector<LogEntryData>& entries)>;
+    using CloseRequestedCallback = std::function<void(const std::string& reason)>;
+    using KillSessionCallback = std::function<void(uint64_t targetSessionId)>;
+    using KillSessionResponseCallback = std::function<void(bool success, const std::string& errorMessage)>;
+
     using SetSceneEnabledCallback = std::function<void(uint64_t sceneId, bool enabled)>;
     using SetSceneEnabledResponseCallback = std::function<void(bool success, const std::string& errorMessage)>;
     using AddEntityToSceneCallback = std::function<void(uint64_t entityId, uint64_t sceneId)>;
@@ -331,6 +797,12 @@ public:
     {
         std::string slotName;
         std::array<uint8_t, 32> samplerAssetId{};
+    };
+
+    struct MaterialXTextureData
+    {
+        std::string file;
+        std::array<uint8_t, 32> textureAssetId{};
     };
 
     /// Blend-state mirror carried over the wire with MaterialAssetData.
@@ -353,9 +825,13 @@ public:
         std::array<uint8_t, 32> shaderAssetId{};
         std::vector<MaterialPropertyData> properties;
         int32_t renderQueue = 2000;
+        bool renderQueueAuthored = false;
         bool castsShadows = true;
         bool receivesShadows = true;
         bool depthWrite = true;
+        bool depthWriteAuthored = false;
+        std::string depthCompare;
+        uint32_t cullMode = 0;
         uint64_t creatorSessionId = 0;
         uint64_t version = 0;
         uint64_t modifiedAt = 0;
@@ -363,7 +839,15 @@ public:
         std::vector<std::string> enabledKeywords;
         std::vector<SamplerOverrideData> samplerOverrides;
         bool useOIT = false;
+        bool useOITAuthored = false;
         BlendStateData blendState;
+        bool blendStateAuthored = false;
+        std::array<uint8_t, 32> materialXDocumentId{};
+        std::string materialXElement;
+        std::string materialXAlphaMode;
+        float materialXAlphaCutoff = 0.5f;
+        float materialXPreviewOpacityThreshold = 0.0f;
+        std::vector<MaterialXTextureData> materialXTextures;
     };
 
     using CreateMaterialCallback = std::function<void(const MaterialAssetData& material, uint64_t requestId)>;
@@ -380,7 +864,7 @@ public:
         std::function<void(const std::array<uint8_t, 32>& materialId,
                            const std::vector<MaterialPropertyData>& properties, uint64_t requestId)>;
     using UpdateMaterialPropertiesBatchResponseCallback =
-        std::function<void(bool success, uint64_t newVersion, const std::string& errorMessage)>;
+        std::function<void(bool success, uint64_t newVersion, const std::string& errorMessage, uint64_t requestId)>;
 
     using MaterialPropertyUpdateCallback =
         std::function<void(const std::array<uint8_t, 32>& materialId, const std::string& propertyName,
@@ -469,9 +953,19 @@ public:
 
     using PermissionRequestCancelledCallback = std::function<void(uint64_t requestId, PermissionKey key)>;
 
+    using SceneEditPermissionResponseCallback =
+        std::function<void(uint64_t requestId, uint64_t respondingSessionId, bool granted, bool isNewGrant)>;
+
+    // Collaborative edit action callbacks
+    using ActionOutcomeCallback = std::function<void(const ActionOutcomeData&)>;
+    using ActionStatusRequestCallback = std::function<void(const ActionStatusRequestData&)>;
+    using VoteRequestCallback = std::function<void(const VoteRequestData&)>;
+    using VoteAnswerCallback = std::function<void(uint64_t voteId, bool possible)>;
+    using PropertyRevisionSnapshotCallback = std::function<void(const std::vector<PropertyRevisionData>&)>;
+
     // Spatial anchoring callbacks
     using RegisterLandmarkRequestCallback =
-        std::function<void(uint64_t requestId, const std::vector<uint8_t>& definitionMsgData)>;
+        std::function<void(uint64_t requestId, Result<EntropyShared::Spatial::TrackableDefinition> definition)>;
     using RegisterLandmarkResponseCallback =
         std::function<void(uint64_t requestId, bool success, uint64_t landmarkId, const std::string& errorMessage)>;
     using LandmarkObservationMsgCallback =
@@ -491,9 +985,10 @@ public:
      *                        If nullptr, creates an internal registry (for single-session use).
      * @param schemaRegistry Optional ComponentSchemaRegistry for schema operations.
      *                      If nullptr, schema operations will not be available.
+     * @param coreDescriptorDigest Exact built-in descriptor digest for handshake negotiation, if supported.
      */
     NetworkSession(NetworkConnection* connection, PropertyRegistry* externalRegistry = nullptr,
-                   ComponentSchemaRegistry* schemaRegistry = nullptr);
+                   ComponentSchemaRegistry* schemaRegistry = nullptr, std::string coreDescriptorDigest = {});
     ~NetworkSession() override;
 
     // Connection management
@@ -510,18 +1005,41 @@ public:
      * @brief Set up connection callbacks to route messages to this session
      *
      * This method registers this session's message and state callbacks with the
-     * underlying connection. SessionManager calls this automatically, but direct
-     * users (like tests) must call it manually after construction.
+     * underlying connection and starts processing received messages. Direct users
+     * (like tests) must call it manually after construction.
      *
      * @note Must be called before any messages will be received
      */
     void setupCallbacks();
 
+    /**
+     * @brief Starts processing received messages; until then they wait in the session's queue
+     *
+     * SessionManager::startSession calls this once the owner has installed its callbacks.
+     */
+    void startMessageWorker();
+
     // Handshake
-    Result<void> performHandshake(const std::string& clientType, const std::string& clientId);
+    Result<void> performHandshake(const std::string& clientType, const std::string& clientId,
+                                  const std::vector<uint8_t>& launchId, const std::vector<uint8_t>& instanceToken = {},
+                                  const std::string& manifest = {}, const std::vector<uint8_t>& contractExchange = {});
     bool isHandshakeComplete() const {
         return _handshakeComplete;
     }
+
+    [[nodiscard]] Result<void> sendContractStateSnapshot(const ContractStateSnapshot& snapshot);
+    [[nodiscard]] Result<void> sendContractStateStream(const ContractStateStreamFrame& frame);
+    [[nodiscard]] Result<void> sendContractCommand(const ContractCommandFrame& frame);
+    [[nodiscard]] Result<void> sendContractAssetRequest(const ContractAssetRequest& request);
+    [[nodiscard]] Result<void> sendContractAssetResponse(const ContractAssetResponse& response);
+    [[nodiscard]] Result<void> sendPortalAssetRangeRequest(const PortalAssetRangeRequest& request);
+    [[nodiscard]] Result<void> sendPortalAssetRangeResponse(const ContractAssetResponse& response);
+    [[nodiscard]] Result<void> sendVisitRequest(uint64_t requestId, const std::string& venueId);
+    [[nodiscard]] Result<void> sendVisitSceneRequest(const VisitSceneRequest& request);
+    [[nodiscard]] Result<void> sendVisitSceneSnapshot(const VisitSceneSnapshot& snapshot);
+    [[nodiscard]] Result<void> sendVisitScenePublication(const VisitScenePublication& publication);
+    [[nodiscard]] Result<void> sendVisitResult(uint64_t requestId, const std::string& venueId, bool accepted,
+                                               const std::string& detail);
 
     // Diagnostics
     const std::string& getSessionId() const noexcept {
@@ -531,14 +1049,26 @@ public:
     // Send protocol messages
     Result<void> sendEntityCreated(uint64_t entityId, const std::string& appId, const std::string& typeName,
                                    uint64_t parentId, const std::vector<ComponentGroupData>& components = {},
-                                   uint64_t targetSceneId = 0, const std::string& entityName = "");
-    Result<void> sendEntityDestroyed(uint64_t entityId);
-    Result<void> sendComponentAdded(uint64_t entityId, const ComponentGroupData& component);
-    Result<void> sendComponentRemoved(uint64_t entityId, ComponentTypeHash typeHash);
+                                   uint64_t targetSceneId = 0, const std::string& entityName = "",
+                                   const std::string& entityUuid = "");
+    Result<void> sendEntityDestroyed(uint64_t entityId, uint64_t actionNumber);
+    Result<void> sendComponentAdded(uint64_t entityId, const ComponentGroupData& component, uint64_t actionNumber = 0, uint64_t componentRevision = 0);
+    Result<void> sendComponentRemoved(uint64_t entityId, ComponentTypeHash typeHash, uint64_t actionNumber = 0, uint64_t componentRevision = 0);
     Result<void> sendCreateNodeResponse(uint32_t requestId, uint64_t nodeId, bool success,
-                                        const std::string& errorMessage);
-    Result<void> sendPropertyUpdate(PropertyHash hash, PropertyType type, const PropertyValue& value);
+                                        const std::string& errorMessage, const std::string& entityUuid = "");
+    Result<void> sendPropertyUpdate(PropertyHash hash, PropertyType type, const PropertyValue& value,
+                                    uint64_t revision, uint64_t actionNumber, bool preview);
+    struct PropertyUpdateView {
+        PropertyHash hash;
+        PropertyType type;
+        const PropertyValue& value;
+        uint64_t revision;
+    };
+
     Result<void> sendPropertyUpdateBatch(const std::vector<uint8_t>& batchData);
+    // Sends committed updates synchronously. A partial failure may follow successful submissions.
+    [[nodiscard]] Result<void> sendPropertyUpdateBatch(std::span<const PropertyUpdateView> updates,
+                                                        const PropertyRegistry* presentationRegistry = nullptr);
     Result<void> sendSceneSnapshot(const std::vector<uint8_t>& snapshotData);
 
     // =========================================================================
@@ -653,6 +1183,7 @@ public:
 
     // Heartbeat protocol
     Result<void> sendHeartbeat();
+    Result<void> sendHeartbeat(uint64_t timestamp);
     Result<void> sendHeartbeatResponse(uint64_t clientTimestamp);
     std::chrono::steady_clock::time_point getLastHeartbeatReceived() const;
 
@@ -730,6 +1261,25 @@ public:
     Result<void> sendCreateSceneResponse(bool success, uint64_t sceneId, const std::string& errorMessage);
     Result<void> sendDestroySceneRequest(uint64_t sceneId);
     Result<void> sendDestroySceneResponse(bool success, const std::string& errorMessage);
+    Result<void> sendListAppsRequest();
+    Result<void> sendListAppsResponse(bool success, const std::vector<SessionInfoData>& sessions,
+                                      const CanvasStatsData& canvas, const std::string& errorMessage);
+    Result<void> sendListClientsRequest();
+    Result<void> sendListClientsResponse(bool success, const std::vector<SessionInfoData>& sessions,
+                                         const std::string& errorMessage);
+    Result<void> sendDisconnectSessionRequest(uint64_t targetSessionId);
+    Result<void> sendDisconnectSessionResponse(bool success, const std::string& errorMessage);
+    Result<void> sendSessionConnected(const SessionInfoData& session, bool isPortal);
+    Result<void> sendSessionDisconnected(const SessionInfoData& session, bool isPortal);
+    Result<void> sendListScenesRequest();
+    Result<void> sendListScenesResponse(bool success, const std::vector<SceneInfoData>& scenes,
+                                        const std::string& errorMessage);
+    Result<void> sendSubscribeLogsRequest();
+    Result<void> sendSubscribeLogsResponse(bool success, const std::string& errorMessage);
+    Result<void> sendLogEntries(const std::vector<LogEntryData>& entries);
+    Result<void> sendCloseRequested(const std::string& reason);
+    Result<void> sendKillSessionRequest(uint64_t targetSessionId);
+    Result<void> sendKillSessionResponse(bool success, const std::string& errorMessage);
     Result<void> sendSetSceneEnabledRequest(uint64_t sceneId, bool enabled);
     Result<void> sendSetSceneEnabledResponse(bool success, const std::string& errorMessage);
     Result<void> sendAddEntityToSceneRequest(uint64_t entityId, uint64_t sceneId);
@@ -747,7 +1297,7 @@ public:
                                                           const std::vector<MaterialPropertyData>& properties,
                                                           uint64_t requestId = 0);
     Result<void> sendUpdateMaterialPropertiesBatchResponse(bool success, uint64_t newVersion,
-                                                           const std::string& errorMessage);
+                                                           const std::string& errorMessage, uint64_t requestId = 0);
     Result<void> sendMaterialPropertyUpdate(const std::array<uint8_t, 32>& materialId, const std::string& propertyName,
                                             const PropertyValue& value, uint64_t newVersion, uint64_t originSessionId);
     Result<void> sendMaterialSubscribeRequest(const std::array<uint8_t, 32>& materialId, uint64_t requestId = 0);
@@ -796,8 +1346,19 @@ public:
 
     Result<void> sendPermissionRequestCancelled(uint64_t requestId, PermissionKey key);
 
+    Result<void> sendSceneEditPermissionResponse(uint64_t requestId, uint64_t respondingSessionId, bool granted,
+                                                 bool isNewGrant);
+
+    // Collaborative edit action messages (reliable)
+    Result<void> sendActionOutcome(const ActionOutcomeData& outcome);
+    Result<void> sendActionStatusRequest(const ActionStatusRequestData& request);
+    Result<void> sendVoteRequest(const VoteRequestData& request);
+    Result<void> sendVoteAnswer(uint64_t voteId, bool possible);
+    Result<void> sendPropertyRevisionSnapshot(const std::vector<PropertyRevisionData>& revisions);
+
     // Spatial anchoring messages
-    Result<void> sendRegisterLandmarkRequest(uint64_t requestId, const std::vector<uint8_t>& definitionMsgData);
+    Result<void> sendRegisterLandmarkRequest(uint64_t requestId,
+                                             const EntropyShared::Spatial::TrackableDefinition& definition);
     Result<void> sendRegisterLandmarkResponse(uint64_t requestId, bool success, uint64_t landmarkId,
                                               const std::string& errorMessage = "");
     Result<void> sendLandmarkObservation(uint64_t landmarkId, uint64_t observerSessionId, bool detected,
@@ -813,10 +1374,32 @@ public:
     void setEntityDestroyedCallback(EntityDestroyedCallback callback);
     void setComponentAddedCallback(ComponentAddedCallback callback);
     void setComponentRemovedCallback(ComponentRemovedCallback callback);
+    void setComponentAddedRequestCallback(ComponentAddedRequestCallback callback);
+    void setComponentAddedStateCallback(ComponentAddedStateCallback callback);
+    void setComponentRemovedRequestCallback(ComponentRemovedRequestCallback callback);
+    void setComponentRemovedStateCallback(ComponentRemovedStateCallback callback);
     void setCreateNodeResponseCallback(CreateNodeResponseCallback callback);
     void setPropertyUpdateCallback(PropertyUpdateCallback callback);
+    /// Replaces the property callback with a read-only batch view valid until the callback returns.
+    void setPropertyUpdateReaderCallback(PropertyUpdateReaderCallback callback);
     void setSceneSnapshotCallback(SceneSnapshotCallback callback);
     void setHandshakeCallback(HandshakeCallback callback);
+    void setHandshakeExchangeHandler(HandshakeExchangeHandler handler,
+                                     std::shared_ptr<const SessionProtocolCodec> codec = {});
+    void setHandshakeAdmissionCallback(HandshakeAdmissionCallback callback);
+    void setPortalPairingRequired(bool required, bool onlyPairedPortal = false);
+    void setContractStateSnapshotCallback(ContractStateSnapshotCallback callback);
+    void setContractStateStreamCallback(ContractStateStreamCallback callback);
+    void setContractCommandCallback(ContractCommandCallback callback);
+    void setContractAssetRequestCallback(ContractAssetRequestCallback callback);
+    void setContractAssetResponseCallback(ContractAssetResponseCallback callback);
+    void setPortalAssetRangeRequestCallback(PortalAssetRangeRequestCallback callback);
+    void setPortalAssetRangeResponseCallback(PortalAssetRangeResponseCallback callback);
+    void setVisitRequestCallback(VisitRequestCallback callback);
+    void setVisitSceneRequestCallback(VisitSceneRequestCallback callback);
+    void setVisitSceneSnapshotCallback(VisitSceneSnapshotCallback callback);
+    void setVisitScenePublicationCallback(VisitScenePublicationCallback callback);
+    void setVisitResultCallback(VisitResultCallback callback);
     void setErrorCallback(ErrorCallback callback);
     void setHeartbeatCallback(HeartbeatCallback callback);
     void setHeartbeatResponseCallback(HeartbeatResponseCallback callback);
@@ -869,6 +1452,22 @@ public:
     void setCreateSceneResponseCallback(CreateSceneResponseCallback callback);
     void setDestroySceneCallback(DestroySceneCallback callback);
     void setDestroySceneResponseCallback(DestroySceneResponseCallback callback);
+    void setListAppsCallback(ListAppsCallback callback);
+    void setListAppsResponseCallback(ListAppsResponseCallback callback);
+    void setListClientsCallback(ListClientsCallback callback);
+    void setListClientsResponseCallback(ListClientsResponseCallback callback);
+    void setDisconnectSessionCallback(DisconnectSessionCallback callback);
+    void setDisconnectSessionResponseCallback(DisconnectSessionResponseCallback callback);
+    void setSessionConnectedCallback(SessionConnectedCallback callback);
+    void setSessionDisconnectedCallback(SessionDisconnectedCallback callback);
+    void setListScenesCallback(ListScenesCallback callback);
+    void setListScenesResponseCallback(ListScenesResponseCallback callback);
+    void setSubscribeLogsCallback(SubscribeLogsCallback callback);
+    void setSubscribeLogsResponseCallback(SubscribeLogsResponseCallback callback);
+    void setLogEntriesCallback(LogEntriesCallback callback);
+    void setCloseRequestedCallback(CloseRequestedCallback callback);
+    void setKillSessionCallback(KillSessionCallback callback);
+    void setKillSessionResponseCallback(KillSessionResponseCallback callback);
     void setSetSceneEnabledCallback(SetSceneEnabledCallback callback);
     void setSetSceneEnabledResponseCallback(SetSceneEnabledResponseCallback callback);
     void setAddEntityToSceneCallback(AddEntityToSceneCallback callback);
@@ -907,6 +1506,14 @@ public:
     void setHostnamePermissionResponseCallback(HostnamePermissionResponseCallback callback);
     void setPermissionRevokedCallback(PermissionRevokedCallback callback);
     void setPermissionRequestCancelledCallback(PermissionRequestCancelledCallback callback);
+    void setSceneEditPermissionResponseCallback(SceneEditPermissionResponseCallback callback);
+
+    // Collaborative edit action callbacks
+    void setActionOutcomeCallback(ActionOutcomeCallback callback);
+    void setActionStatusRequestCallback(ActionStatusRequestCallback callback);
+    void setVoteRequestCallback(VoteRequestCallback callback);
+    void setVoteAnswerCallback(VoteAnswerCallback callback);
+    void setPropertyRevisionSnapshotCallback(PropertyRevisionSnapshotCallback callback);
 
     // Spatial anchoring callbacks
     void setRegisterLandmarkRequestCallback(RegisterLandmarkRequestCallback callback);
@@ -977,9 +1584,49 @@ public:
 private:
     static std::string generateSessionId();
 
-    void onMessageReceived(const std::vector<uint8_t>& data);
+    enum class ContractHandshakePhase {
+        Idle,
+        ClientSending,
+        ClientChallenge,
+        ClientFinal,
+        ServerHello,
+        ServerProof,
+        Complete,
+        PairedPortal,
+        CanvasVisit,
+        Failed
+    };
+
+    enum class LegacyDelivery {
+        Reliable,
+        Unreliable,
+        AssetUpload,
+        AssetDownload
+    };
+
+    bool allowsContractCommand(ContractCommandActor actor, ContractCommandKind kind, ContractCommandStatus status,
+                               bool sending) const;
+    Result<void> checkOrdinarySend() const;
+    Result<void> sendLegacyMessage(const std::vector<uint8_t>& data,
+                                   LegacyDelivery delivery = LegacyDelivery::Reliable) const;
+
+    Result<void> sendHandshakeRequest(const std::string& clientType, const std::string& clientId,
+                                      const std::vector<uint8_t>& launchId, const std::vector<uint8_t>& instanceToken,
+                                      const std::string& manifest, const std::vector<uint8_t>& contractExchange);
+    void handleContractHandshake(capnp::AnyStruct::Reader message, size_t frameSize);
+    void handleContractHandshakeResponse(capnp::AnyStruct::Reader message, size_t frameSize);
+    Result<void> sendContractHandshakeResponse(const std::vector<uint8_t>& reply, bool complete,
+                                               const std::string& refusal, bool retryableCapacity = false);
+    void failContractHandshake(bool serverSide, const std::string& reason,
+                               NetworkError error = NetworkError::HandshakeFailed);
+    void completeContractHandshake(bool pairedPortal, bool canvasVisit);
+
+    struct ReceiveFrame;
+    void onMessageReceived(std::vector<uint8_t> data);
     void onConnectionStateChanged(ConnectionState state);
-    void handleReceivedMessage(const std::vector<uint8_t>& data);
+    void handleReceivedMessage(const std::shared_ptr<ReceiveFrame>& frame);
+    void handleHeartbeat(uint64_t timestamp);
+    void handleHeartbeatResponse(uint64_t timestamp, uint64_t serverTime);
     void handleUnknownSchema(ComponentTypeHash typeHash);
 
     NetworkConnection* _connection;  // Not owned, managed by ConnectionManager
@@ -990,6 +1637,7 @@ private:
 
     // Schema registry: external (non-owning), optional
     ComponentSchemaRegistry* _schemaRegistry{nullptr};
+    const std::string _coreDescriptorDigest;
 
     // NACK tracking
     SchemaNackTracker _nackTracker;
@@ -1030,10 +1678,30 @@ private:
     EntityDestroyedCallback _entityDestroyedCallback;
     ComponentAddedCallback _componentAddedCallback;
     ComponentRemovedCallback _componentRemovedCallback;
+    ComponentAddedRequestCallback _componentAddedRequestCallback;
+    ComponentAddedStateCallback _componentAddedStateCallback;
+    ComponentRemovedRequestCallback _componentRemovedRequestCallback;
+    ComponentRemovedStateCallback _componentRemovedStateCallback;
     CreateNodeResponseCallback _createNodeResponseCallback;
-    PropertyUpdateCallback _propertyUpdateCallback;
+    using PropertyUpdateHandler = std::variant<PropertyUpdateCallback, PropertyUpdateReaderCallback>;
+    std::atomic<std::shared_ptr<const PropertyUpdateHandler>> _propertyUpdateCallback;
     SceneSnapshotCallback _sceneSnapshotCallback;
     HandshakeCallback _handshakeCallback;
+    std::shared_ptr<const HandshakeExchangeHandler> _handshakeExchangeHandler;
+    std::shared_ptr<const SessionProtocolCodec> _sessionProtocolCodec;
+    HandshakeAdmissionCallback _handshakeAdmissionCallback;
+    ContractStateSnapshotCallback _contractStateSnapshotCallback;
+    ContractStateStreamCallback _contractStateStreamCallback;
+    ContractCommandCallback _contractCommandCallback;
+    ContractAssetRequestCallback _contractAssetRequestCallback;
+    ContractAssetResponseCallback _contractAssetResponseCallback;
+    PortalAssetRangeRequestCallback _portalAssetRangeRequestCallback;
+    PortalAssetRangeResponseCallback _portalAssetRangeResponseCallback;
+    VisitRequestCallback _visitRequestCallback;
+    VisitSceneRequestCallback _visitSceneRequestCallback;
+    VisitSceneSnapshotCallback _visitSceneSnapshotCallback;
+    VisitScenePublicationCallback _visitScenePublicationCallback;
+    VisitResultCallback _visitResultCallback;
     ErrorCallback _errorCallback;
 
     // Schema callbacks
@@ -1082,6 +1750,22 @@ private:
     CreateSceneResponseCallback _createSceneResponseCallback;
     DestroySceneCallback _destroySceneCallback;
     DestroySceneResponseCallback _destroySceneResponseCallback;
+    ListAppsCallback _listAppsCallback;
+    ListAppsResponseCallback _listAppsResponseCallback;
+    ListClientsCallback _listClientsCallback;
+    ListClientsResponseCallback _listClientsResponseCallback;
+    DisconnectSessionCallback _disconnectSessionCallback;
+    DisconnectSessionResponseCallback _disconnectSessionResponseCallback;
+    SessionConnectedCallback _sessionConnectedCallback;
+    SessionDisconnectedCallback _sessionDisconnectedCallback;
+    ListScenesCallback _listScenesCallback;
+    ListScenesResponseCallback _listScenesResponseCallback;
+    SubscribeLogsCallback _subscribeLogsCallback;
+    SubscribeLogsResponseCallback _subscribeLogsResponseCallback;
+    LogEntriesCallback _logEntriesCallback;
+    CloseRequestedCallback _closeRequestedCallback;
+    KillSessionCallback _killSessionCallback;
+    KillSessionResponseCallback _killSessionResponseCallback;
     SetSceneEnabledCallback _setSceneEnabledCallback;
     SetSceneEnabledResponseCallback _setSceneEnabledResponseCallback;
     AddEntityToSceneCallback _addEntityToSceneCallback;
@@ -1120,6 +1804,14 @@ private:
     HostnamePermissionResponseCallback _hostnamePermissionResponseCallback;
     PermissionRevokedCallback _permissionRevokedCallback;
     PermissionRequestCancelledCallback _permissionRequestCancelledCallback;
+    SceneEditPermissionResponseCallback _sceneEditPermissionResponseCallback;
+
+    // Collaborative edit action callbacks
+    ActionOutcomeCallback _actionOutcomeCallback;
+    ActionStatusRequestCallback _actionStatusRequestCallback;
+    VoteRequestCallback _voteRequestCallback;
+    VoteAnswerCallback _voteAnswerCallback;
+    PropertyRevisionSnapshotCallback _propertyRevisionSnapshotCallback;
 
     // Spatial anchoring callbacks
     RegisterLandmarkRequestCallback _registerLandmarkRequestCallback;
@@ -1145,8 +1837,22 @@ private:
 
     // Handshake state
     std::atomic<bool> _handshakeComplete{false};
+    std::atomic<ContractHandshakePhase> _contractHandshakePhase{ContractHandshakePhase::Idle};
+    std::atomic<bool> _pairedPortalServerSide{false};
+    std::atomic<bool> _portalPairingRequired{false};
+    std::atomic<bool> _onlyPairedPortal{false};
+    std::atomic<bool> _contractTransportClosed{false};
+    HandshakeExchangeContext _contractContext;
+    std::vector<uint8_t> _contractPresentedToken;
+    std::vector<uint8_t> _contractHello;
+    uint8_t _contractCapabilities = 0;
+    bool _handshakeRequested = false;
+    bool _legacyHandshakeReceived = false;
     std::string _clientType;
     std::string _clientId;
+    std::string _manifest;
+    std::vector<uint8_t> _instanceToken;
+    std::vector<uint8_t> _launchId;
 
     // Shutdown coordination
     std::atomic<bool> _shuttingDown{false};
@@ -1160,6 +1866,9 @@ private:
         PropertyType type;
         PropertyValue value;
         std::chrono::steady_clock::time_point timestamp;
+        uint64_t revision = 0;
+        uint64_t actionNumber = 0;
+        bool preview = false;
     };
     std::unordered_map<PropertyHash, PendingPropertyUpdate> _pendingPropertyUpdates;
     mutable std::mutex _pendingUpdatesMutex;
@@ -1178,14 +1887,16 @@ private:
     // Receive thread pushes messages to queue, worker thread processes them.
     // This prevents slow callbacks from blocking the receive path and allows
     // heartbeat detection to work correctly even when app is busy.
-    std::deque<std::vector<uint8_t>> _messageQueue;
+    // A consumer may finish reading after the session has disconnected.
+    std::shared_ptr<size_t> _retainedFrameBytes = std::make_shared<size_t>(0);
+    std::deque<std::shared_ptr<ReceiveFrame>> _messageQueue;
+    size_t _messageQueueBytes = 0;
     std::mutex _messageQueueMutex;
     std::condition_variable _messageQueueCV;
     std::thread _messageWorkerThread;
     std::atomic<bool> _messageWorkerRunning{false};
 
     void messageWorkerLoop();
-    void startMessageWorker();
     void stopMessageWorker();
 };
 

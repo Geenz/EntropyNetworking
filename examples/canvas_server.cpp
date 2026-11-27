@@ -131,7 +131,9 @@ int main() {
 
                 // Set up handshake callback
                 // This fires after connection is established and schemas are sent
-                sessMgr.setHandshakeCallback(session, [](const string& clientType, const string& clientId) {
+                sessMgr.setHandshakeCallback(session, [](const string& clientType, const string& clientId,
+                                                         const std::vector<uint8_t>&, const std::vector<uint8_t>&,
+                                                         const string&) {
                     ENTROPY_LOG_INFO(">>> Handshake complete!");
                     ENTROPY_LOG_INFO(std::format("    Client type: {}", clientType));
                     ENTROPY_LOG_INFO(std::format("    Client ID: {}", clientId));
@@ -143,10 +145,16 @@ int main() {
                     session,
                     [](uint64_t entityId, const string& /*appId*/, const string& typeName, uint64_t /*parentId*/,
                        const std::vector<EntropyEngine::Networking::NetworkSession::ComponentGroupData>& components,
-                       uint64_t /*targetSceneId*/, const string& /*entityName*/) {
+                       uint64_t /*targetSceneId*/, const string& /*entityName*/, const string&) {
                         ENTROPY_LOG_INFO(std::format("Client created entity: {} ({}) with {} components", entityId,
                                                      typeName, components.size()));
                     });
+
+                auto startResult = sessMgr.startSession(session);
+
+                if (startResult.failed()) {
+                    ENTROPY_LOG_ERROR(std::format("Failed to start session: {}", startResult.errorMessage));
+                }
             }
         });
 

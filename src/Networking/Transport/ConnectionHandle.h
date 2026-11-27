@@ -20,6 +20,7 @@
 #include <EntropyCore.h>
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "../Core/ConnectionTypes.h"
@@ -197,6 +198,12 @@ public:
     ConnectionType getType() const;
 
     /**
+     * @brief Gets the process on the other end of an accepted local connection
+     * @return Peer process, or nullopt when the backend cannot tell
+     */
+    std::optional<PeerProcess> getPeerProcess() const;
+
+    /**
      * @brief Checks whether this handle still refers to a live connection
      *
      * Validates that the handle's owner, index, and generation match the
@@ -214,7 +221,7 @@ public:
      * NetworkConnection backend directly.
      * @param callback Function called when messages are received
      */
-    void setMessageCallback(std::function<void(const std::vector<uint8_t>&)> callback) noexcept;
+    void setMessageCallback(std::function<void(std::vector<uint8_t>)> callback) noexcept;
 
     /**
      * @brief Sets callback for connection state changes

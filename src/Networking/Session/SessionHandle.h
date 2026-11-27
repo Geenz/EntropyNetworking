@@ -52,8 +52,9 @@ class SessionManager;
  *
  * Typical workflow:
  * 1. Create via SessionManager::createSession(connectionHandle)
- * 2. Use for protocol operations (sendEntityCreated, etc.)
- * 3. After release, valid() returns false
+ * 2. Install callbacks, then SessionManager::startSession(handle)
+ * 3. Use for protocol operations (sendEntityCreated, etc.)
+ * 4. After release, valid() returns false
  *
  * @code
  * ConnectionManager connMgr(1024);
@@ -63,6 +64,7 @@ class SessionManager;
  * conn.connect().wait();
  *
  * auto sess = sessMgr.createSession(conn);
+ * sessMgr.startSession(sess);
  * sess.sendEntityCreated(entityId, appId, typeName, parentId);
  * @endcode
  */
@@ -140,16 +142,18 @@ public:
     Result<void> sendEntityCreated(uint64_t entityId, const std::string& appId, const std::string& typeName,
                                    uint64_t parentId,
                                    const std::vector<NetworkSession::ComponentGroupData>& components = {},
-                                   uint64_t targetSceneId = 0, const std::string& entityName = "") const;
+                                   uint64_t targetSceneId = 0, const std::string& entityName = "",
+                                   const std::string& entityUuid = "") const;
 
     /**
      * @brief Sends EntityDestroyed protocol message
      *
      * Notifies remote peer of entity destruction.
      * @param entityId Entity to destroy
+     * @param actionNumber Client to canvas: the destroy's action number; canvas to client: 0
      * @return Result indicating success or failure
      */
-    Result<void> sendEntityDestroyed(uint64_t entityId) const;
+    Result<void> sendEntityDestroyed(uint64_t entityId, uint64_t actionNumber) const;
 
     /**
      * @brief Sends ComponentAdded protocol message
@@ -159,7 +163,8 @@ public:
      * @param component Component data including type hash and properties
      * @return Result indicating success or failure
      */
-    Result<void> sendComponentAdded(uint64_t entityId, const NetworkSession::ComponentGroupData& component) const;
+    Result<void> sendComponentAdded(uint64_t entityId, const NetworkSession::ComponentGroupData& component,
+                                    uint64_t actionNumber = 0, uint64_t componentRevision = 0) const;
 
     /**
      * @brief Sends ComponentRemoved protocol message
@@ -169,7 +174,7 @@ public:
      * @param typeHash Type hash of the removed component
      * @return Result indicating success or failure
      */
-    Result<void> sendComponentRemoved(uint64_t entityId, ComponentTypeHash typeHash) const;
+    Result<void> sendComponentRemoved(uint64_t entityId, ComponentTypeHash typeHash, uint64_t actionNumber = 0, uint64_t componentRevision = 0) const;
 
     /**
      * @brief Sends CreateNodeResponse answering a create request with the assigned node id
@@ -180,7 +185,7 @@ public:
      * @return Result indicating success or failure
      */
     Result<void> sendCreateNodeResponse(uint32_t requestId, uint64_t nodeId, bool success,
-                                        const std::string& errorMessage) const;
+                                        const std::string& errorMessage, const std::string& entityUuid = "") const;
 
     /**
      * @brief Sends single property update
@@ -189,9 +194,13 @@ public:
      * @param hash Pre-computed property hash
      * @param type Property type
      * @param value Property value
+     * @param revision Client to canvas: base revision; canvas to client: the property's revision at send
+     * @param actionNumber Client to canvas: 0 for a set or preview, else the action number; canvas to client: 0
+     * @param preview True for a drag preview value
      * @return Result indicating success or failure
      */
-    Result<void> sendPropertyUpdate(PropertyHash hash, PropertyType type, const PropertyValue& value) const;
+    Result<void> sendPropertyUpdate(PropertyHash hash, PropertyType type, const PropertyValue& value,
+                                    uint64_t revision, uint64_t actionNumber, bool preview) const;
 
     /**
      * @brief Sends batched property updates
@@ -219,6 +228,13 @@ public:
      * @return Result indicating success or failure
      */
     Result<void> sendHeartbeat() const;
+
+    /**
+     * @brief Sends heartbeat message stamped with the given timestamp
+     * @param timestamp Value the peer echoes back in its HeartbeatResponse
+     * @return Result indicating success or failure
+     */
+    Result<void> sendHeartbeat(uint64_t timestamp) const;
 
     // Asset protocol operations
 
@@ -412,9 +428,21 @@ public:
      */
     Result<void> sendPermissionRequestCancelled(uint64_t requestId, PermissionKey key) const;
 
+    Result<void> sendSceneEditPermissionResponse(uint64_t requestId, uint64_t respondingSessionId, bool granted,
+                                                 bool isNewGrant) const;
+
+    // Collaborative edit action operations (reliable)
+
+    Result<void> sendActionOutcome(const NetworkSession::ActionOutcomeData& outcome) const;
+    Result<void> sendActionStatusRequest(const NetworkSession::ActionStatusRequestData& request) const;
+    Result<void> sendVoteRequest(const NetworkSession::VoteRequestData& request) const;
+    Result<void> sendVoteAnswer(uint64_t voteId, bool possible) const;
+    Result<void> sendPropertyRevisionSnapshot(const std::vector<NetworkSession::PropertyRevisionData>& revisions) const;
+
     // Spatial anchoring operations
 
-    Result<void> sendRegisterLandmarkRequest(uint64_t requestId, const std::vector<uint8_t>& definitionMsgData) const;
+    Result<void> sendRegisterLandmarkRequest(uint64_t requestId,
+                                             const EntropyShared::Spatial::TrackableDefinition& definition) const;
     Result<void> sendRegisterLandmarkResponse(uint64_t requestId, bool success, uint64_t landmarkId,
                                               const std::string& errorMessage = "") const;
     Result<void> sendLandmarkObservation(uint64_t landmarkId, uint64_t observerSessionId, bool detected,
@@ -427,6 +455,13 @@ public:
     Result<void> sendLandmarkSnapshot(const std::vector<uint8_t>& snapshotData) const;
 
     // Handshake operations
+    [[nodiscard]] Result<void> sendContractStateSnapshot(const NetworkSession::ContractStateSnapshot& snapshot) const;
+    [[nodiscard]] Result<void> sendContractStateStream(const NetworkSession::ContractStateStreamFrame& frame) const;
+    [[nodiscard]] Result<void> sendContractCommand(const NetworkSession::ContractCommandFrame& frame) const;
+    [[nodiscard]] Result<void> sendContractAssetRequest(const NetworkSession::ContractAssetRequest& request) const;
+    [[nodiscard]] Result<void> sendContractAssetResponse(const NetworkSession::ContractAssetResponse& response) const;
+    [[nodiscard]] Result<void> sendPortalAssetRangeRequest(const NetworkSession::PortalAssetRangeRequest& request) const;
+    [[nodiscard]] Result<void> sendPortalAssetRangeResponse(const NetworkSession::ContractAssetResponse& response) const;
 
     /**
      * @brief Initiates protocol handshake with remote peer
@@ -443,9 +478,14 @@ public:
      *
      * @param clientType Type identifier for this client (e.g., "EntropyClient", "CanvasViewer")
      * @param clientId Unique identifier for this client instance
+     * @param launchId 16 random bytes minted once per process
+     * @param contractExchange Nonempty initial offer opts into protocol version 2
      * @return Result indicating success or failure
      */
-    Result<void> performHandshake(const std::string& clientType, const std::string& clientId) const;
+    Result<void> performHandshake(const std::string& clientType, const std::string& clientId,
+                                  const std::vector<uint8_t>& launchId, const std::vector<uint8_t>& instanceToken = {},
+                                  const std::string& manifest = {},
+                                  const std::vector<uint8_t>& contractExchange = {}) const;
 
     // Connection queries (pass-through to underlying connection)
 

@@ -93,7 +93,6 @@ endif()
 find_package(LibDataChannel CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(zstd CONFIG REQUIRED)
-find_package(tinyxml2 CONFIG REQUIRED)
 find_package(llhttp CONFIG REQUIRED)
 find_package(CURL CONFIG REQUIRED)
 find_package(glm CONFIG REQUIRED)
@@ -102,10 +101,6 @@ find_package(glm CONFIG REQUIRED)
 if(BUILD_TESTS)
     find_package(GTest CONFIG REQUIRED)
 endif()
-
-# Generate Cap'n Proto code
-set(CAPNP_SCHEMA_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/Networking/Protocol/entropy.capnp")
-capnp_generate_cpp(CAPNP_SRCS CAPNP_HDRS ${CAPNP_SCHEMA_FILE})
 
 # Source files
 set(NETWORKING_SOURCES
@@ -117,7 +112,7 @@ set(NETWORKING_SOURCES
     src/Networking/Core/SchemaNackTracker.cpp
     src/Networking/Protocol/MessageSerializer.cpp
     src/Networking/Protocol/ComponentSchemaSerializer.cpp
-    src/Networking/Protocol/WebDavAdapter.cpp
+    src/Networking/Protocol/TrackableDefinitionSerializer.cpp
     src/Networking/Transport/WebRTCConnection.cpp
     src/Networking/Transport/WebRTCServer.cpp
     src/Networking/Transport/RemoteServer.cpp
@@ -127,17 +122,12 @@ set(NETWORKING_SOURCES
     src/Networking/Session/SessionHandle.cpp
     src/Networking/Session/SessionManager.cpp
     src/Networking/Session/BatchManager.cpp
-    src/Networking/WebDAV/WebDAVUtils.cpp
-    src/Networking/WebDAV/WebDAVPropfindParser.cpp
-    src/Networking/WebDAV/WebDAVReadStream.cpp
-    src/Networking/WebDAV/WebDAVFileSystemBackend.cpp
     # HTTP core client
     src/Networking/HTTP/HttpTypes.h
     src/Networking/HTTP/HttpClient.h
     src/Networking/HTTP/HttpClient.cpp
     src/Networking/HTTP/Proxy.h
     src/Networking/HTTP/Proxy.cpp
-    ${CAPNP_SRCS}
 )
 
 # Unix-only local IPC (Unix domain sockets) — NOT available on iOS (sandbox)
@@ -197,15 +187,14 @@ if(APPLE)
 endif()
 
 # Include directories
-# NOTE: ${CMAKE_CURRENT_BINARY_DIR}/src is required because capnp_generate_cpp places
-# generated headers at ${CMAKE_CURRENT_BINARY_DIR}/src/Networking/Protocol/entropy.capnp.h
-# and includes use <Networking/Protocol/entropy.capnp.h> format
 target_include_directories(EntropyNetworking
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/src>
         $<INSTALL_INTERFACE:include>
 )
+
+include(cmake/PlatformWire.cmake)
 
 # Link dependencies
 target_link_libraries(EntropyNetworking
@@ -217,14 +206,13 @@ target_link_libraries(EntropyNetworking
         OpenSSL::Crypto
         LibDataChannel::LibDataChannel
         zstd::libzstd
-        tinyxml2::tinyxml2
         llhttp::llhttp_static
         CURL::libcurl
 )
 
 # Link WinHTTP for system proxy/PAC detection on Windows
 if (WIN32)
-    target_link_libraries(EntropyNetworking PRIVATE winhttp)
+    target_link_libraries(EntropyNetworking PRIVATE winhttp advapi32)
 endif()
 
 # Link Apple frameworks for proxy resolution
@@ -291,6 +279,7 @@ include(GNUInstallDirs)
 
 install(TARGETS EntropyNetworking
     EXPORT EntropyNetworkingTargets
+    FILE_SET platform_wire_headers DESTINATION include
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -299,11 +288,6 @@ install(TARGETS EntropyNetworking
 install(DIRECTORY src/
     DESTINATION include
     FILES_MATCHING PATTERN "*.h"
-)
-
-# Install generated Cap'n Proto headers
-install(FILES ${CAPNP_HDRS}
-    DESTINATION include/Networking/Protocol
 )
 
 install(EXPORT EntropyNetworkingTargets

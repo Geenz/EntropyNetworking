@@ -9,7 +9,7 @@
 
 #include "PropertyTypes.h"
 
-#include "Networking/Protocol/entropy.capnp.h"
+#include "Networking/Protocol/PlatformMessage.h"
 
 namespace EntropyEngine
 {

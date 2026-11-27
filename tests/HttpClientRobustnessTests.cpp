@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <future>
 #include <thread>
 
 #include "DavTree.h"
@@ -420,32 +421,107 @@ TEST_F(HttpClientRobustnessTests, HeaderCaseNormalization) {
     EXPECT_EQ(resp.headers.find("ETag"), resp.headers.end());
 }
 
-// Test closeIdle functionality
 TEST_F(HttpClientRobustnessTests, CloseIdleConnections) {
-    // Always-on local test for closeIdle()
     DavTree tree;
-    tree.addDir("/");
-    tree.addFile("/hello.txt", "hello", "text/plain");
-    MiniDavServer server(tree, "/dav/");
+    MiniDavServer server(tree);
     server.start();
 
-    // Make first request
+    HttpClient localClient;
     HttpRequest req;
-    req.method = HttpMethod::GET;
+    req.method = HttpMethod::PUT;
     req.scheme = "http";
     req.host = std::string("127.0.0.1:") + std::to_string(server.port());
-    req.path = "/dav/hello.txt";
+    req.path = "/keep-alive";
+    req.headers["X-Custom-Header"] = "one";
+    req.body = {'a'};
 
     RequestOptions opts;
-    opts.totalDeadline = std::chrono::milliseconds(10000);
+    opts.totalDeadline = std::chrono::seconds(2);
+    opts.proxyPolicy = ProxyPolicy::DirectOnly;
+    opts.enableRetries = false;
 
-    auto resp1 = client.execute(req, opts);
-    EXPECT_TRUE(resp1.isSuccess());
+    auto first = localClient.execute(req, opts);
+    ASSERT_EQ(first.statusCode, 200) << first.statusMessage;
+    ASSERT_TRUE(first.headers.contains("x-connection-id"));
+    EXPECT_EQ(std::string(first.body.begin(), first.body.end()), "PUT|a|one");
 
-    // Close idle connections
+    req.method = HttpMethod::GET;
+    req.headers.clear();
+    req.body.clear();
+    auto reused = localClient.execute(req, opts);
+    ASSERT_EQ(reused.statusCode, 200) << reused.statusMessage;
+    ASSERT_TRUE(reused.headers.contains("x-connection-id"));
+    EXPECT_EQ(reused.headers.at("x-connection-id"), first.headers.at("x-connection-id"));
+    EXPECT_EQ(std::string(reused.body.begin(), reused.body.end()), "GET||");
+
+    localClient.closeIdle();
+    auto refreshed = localClient.execute(req, opts);
+    ASSERT_EQ(refreshed.statusCode, 200) << refreshed.statusMessage;
+    ASSERT_TRUE(refreshed.headers.contains("x-connection-id"));
+    EXPECT_NE(refreshed.headers.at("x-connection-id"), first.headers.at("x-connection-id"));
+}
+
+TEST_F(HttpClientRobustnessTests, ConcurrentTransfersAndCloseIdle) {
+    DavTree uploadTree;
+    DavTree fetchTree;
+    MiniDavServer uploadServer(uploadTree);
+    MiniDavServer fetchServer(fetchTree);
+    uploadServer.start();
+    fetchServer.start();
+
+    HttpRequest upload;
+    upload.method = HttpMethod::POST;
+    upload.scheme = "http";
+    upload.host = "127.0.0.1:" + std::to_string(uploadServer.port());
+    upload.path = "/post";
+
+    std::promise<void> uploadStarted;
+    std::promise<void> resumeUpload;
+    auto uploadReady = uploadStarted.get_future();
+    auto uploadCanResume = resumeUpload.get_future();
+    RequestOptions uploadOptions;
+    uploadOptions.totalDeadline = std::chrono::seconds(8);
+    uploadOptions.proxyPolicy = ProxyPolicy::DirectOnly;
+    uploadOptions.expect100Continue = false;
+    uploadOptions.contentLength = 1;
+    bool sent = false;
+    uploadOptions.uploadRead = [&](char* data, size_t capacity) -> size_t {
+        if (sent || capacity == 0) {
+            return 0;
+        }
+
+        sent = true;
+        uploadStarted.set_value();
+        if (uploadCanResume.wait_for(std::chrono::seconds(6)) != std::future_status::ready) {
+            return CURL_READFUNC_ABORT;
+        }
+
+        data[0] = 'a';
+        return 1;
+    };
+
+    auto uploadResponse = std::async(std::launch::async, [&] {
+        return client.execute(upload, uploadOptions);
+    });
+
+    const auto active = uploadReady.wait_for(std::chrono::seconds(2));
+    EXPECT_EQ(active, std::future_status::ready);
+
+    HttpRequest fetch;
+    fetch.scheme = "http";
+    fetch.host = "127.0.0.1:" + std::to_string(fetchServer.port());
+    fetch.path = "/get";
+    RequestOptions fetchOptions;
+    fetchOptions.totalDeadline = std::chrono::seconds(2);
+    fetchOptions.proxyPolicy = ProxyPolicy::DirectOnly;
+    fetchOptions.enableRetries = false;
+    auto fetched = client.execute(fetch, fetchOptions);
+    EXPECT_EQ(fetched.statusCode, 200) << fetched.statusMessage;
+    EXPECT_EQ(uploadResponse.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+
     client.closeIdle();
-
-    // Make second request - should still work
-    auto resp2 = client.execute(req, opts);
-    EXPECT_TRUE(resp2.isSuccess());
+    resumeUpload.set_value();
+    auto uploaded = uploadResponse.get();
+    EXPECT_EQ(uploaded.statusCode, 200) << uploaded.statusMessage;
+    EXPECT_EQ(std::string(uploaded.body.begin(), uploaded.body.end()), "a");
 }

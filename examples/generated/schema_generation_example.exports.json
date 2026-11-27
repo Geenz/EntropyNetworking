@@ -1,0 +1,29 @@
+{
+  "format_version": 1,
+  "name": "schema_generation_example",
+  "prefix": "Example",
+  "library": "",
+  "types": [
+    {
+      "kind": "record",
+      "qualified": "Transform",
+      "c_name": "ExampleTransform",
+      "form": "",
+      "cs": null
+    },
+    {
+      "kind": "record",
+      "qualified": "Player",
+      "c_name": "ExamplePlayer",
+      "form": "",
+      "cs": null
+    },
+    {
+      "kind": "record",
+      "qualified": "Light",
+      "c_name": "ExampleLight",
+      "form": "",
+      "cs": null
+    }
+  ]
+}

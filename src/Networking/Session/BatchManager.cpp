@@ -13,7 +13,7 @@
 
 #include <format>
 
-#include "Networking/Protocol/entropy.capnp.h"
+#include "Networking/Protocol/PlatformMessage.h"
 #include "SessionHandle.h"
 #include "SessionManager.h"
 
@@ -106,7 +106,7 @@ void BatchManager::processBatch() {
     try {
         // Build Cap'n Proto PropertyUpdateBatch
         capnp::MallocMessageBuilder builder;
-        auto message = builder.initRoot<Protocol::Message>();
+        auto message = EntropyEngine::Networking::Protocol::PlatformMessage::init(builder);
         auto batch = message.initPropertyUpdateBatch();
 
         // Set timestamp and sequence

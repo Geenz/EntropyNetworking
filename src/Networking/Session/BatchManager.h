@@ -41,6 +41,7 @@ namespace EntropyEngine::Networking
  * ConnectionManager connMgr(1024);
  * SessionManager sessMgr(&connMgr, 512);
  * auto session = sessMgr.createSession(connection);
+ * sessMgr.startSession(session);
  *
  * auto batcher = std::make_shared<BatchManager>(session);
  *

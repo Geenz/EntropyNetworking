@@ -1,0 +1,29 @@
+{
+  "format_version": 1,
+  "name": "schema_generation_tests",
+  "prefix": "Schema",
+  "library": "",
+  "types": [
+    {
+      "kind": "record",
+      "qualified": "TestTransform",
+      "c_name": "SchemaTestTransform",
+      "form": "",
+      "cs": null
+    },
+    {
+      "kind": "record",
+      "qualified": "TestComponent",
+      "c_name": "SchemaTestComponent",
+      "form": "",
+      "cs": null
+    },
+    {
+      "kind": "record",
+      "qualified": "TestBitFields",
+      "c_name": "SchemaTestBitFields",
+      "form": "",
+      "cs": null
+    }
+  ]
+}

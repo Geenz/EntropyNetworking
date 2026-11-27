@@ -49,6 +49,10 @@ private:
     ConnectionManager* _connMgr;
     std::string _socketPath;
     int _serverSocket{-1};
+    int _ownerDirectory{-1};
+    std::string _ownerSocketName;
+    uint64_t _ownerSocketDevice{0};
+    uint64_t _ownerSocketInode{0};
     std::atomic<bool> _listening{false};
     LocalServerConfig _config{};
 };

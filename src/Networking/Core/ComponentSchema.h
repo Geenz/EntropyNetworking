@@ -46,7 +46,7 @@ struct PropertyDefinition
      * @brief Equality comparison for property definitions
      *
      * Two definitions are equal if all fields match exactly, including metadata.
-     * Note: Structural hash only uses name/type/offset/size (not metadata).
+     * Note: Structural hash only uses name and type (not offset, size or metadata).
      */
     bool operator==(const PropertyDefinition& other) const {
         return name == other.name && type == other.type && offset == other.offset && size == other.size &&
@@ -81,7 +81,7 @@ struct ComponentSchema
     std::string appId;            ///< Originating application ID
     std::string componentName;    ///< Human-readable component name
     uint32_t schemaVersion;       ///< Schema version for evolution
-    PropertyHash structuralHash;  ///< Hash of field layout
+    PropertyHash structuralHash;  ///< Hash of field names, types and order
     std::vector<PropertyDefinition> properties;
     size_t totalSize;  ///< Total component size in bytes
     bool isPublic;     ///< Whether schema is published for discovery
@@ -89,8 +89,8 @@ struct ComponentSchema
     /**
      * @brief Check structural compatibility with another schema
      *
-     * Two schemas are structurally compatible if they have identical
-     * field layouts (same fields, types, and offsets).
+     * Two schemas are structurally compatible if they have the same
+     * field names and types in the same declaration order.
      *
      * This is a fast O(1) check using structural hash comparison.
      *
@@ -118,12 +118,12 @@ struct ComponentSchema
     /**
      * @brief Build canonical string representation for hashing
      *
-     * Format: "{appId}.{componentName}@{version}{prop1:type1:offset1:size1,...}"
-     * - Properties sorted by name (ASCII lexicographic order)
+     * Format: "{componentName}@{version}{prop1:type1,prop2:type2,...}"
+     * - Properties in declaration order
      * - All identifiers must be ASCII [a-zA-Z0-9_]
-     * - Used as input for hash computation
+     * - Mirrors the hash inputs: no offsets or sizes
      *
-     * Example: "MyApp.Transform@1{position:Vec3:0:12,rotation:Quat:12:16}"
+     * Example: "Transform@1{position:Vec3,rotation:Quat}"
      *
      * @return Canonical string representation
      */
@@ -132,10 +132,8 @@ struct ComponentSchema
     /**
      * @brief Compute structural hash from properties
      *
-     * Uses SHA-256 of concatenated field definitions:
-     * - For each property: name || type || offset || size
-     * - Concatenated in order
-     * - Hashed to 128 bits
+     * SHA-256 of "name:Type" per property, joined by "," in declaration order, truncated to 128 bits.
+     * No offsets, sizes or host layout, so every platform computes the same hash.
      *
      * Field order matters - reordering fields produces different hash.
      *
@@ -147,15 +145,12 @@ struct ComponentSchema
     /**
      * @brief Compute component type hash
      *
-     * Hash = SHA-256(appId || componentName || schemaVersion || structuralHash)
-     * - appId: Application identifier (UTF-8)
-     * - componentName: Component type name (UTF-8)
-     * - schemaVersion: 4-byte uint32 (big-endian)
-     * - structuralHash: 16 bytes (PropertyHash)
+     * Hash = first 128 bits of SHA-256 over "<componentName>@<schemaVersion>{<structuralHash>}", version in decimal,
+     * structural hash as 32 lowercase hex digits (high then low). appId is not hashed.
      *
      * This provides a globally unique identifier for the component type.
      *
-     * @param appId Application identifier
+     * @param appId Application identifier (not hashed)
      * @param componentName Component type name
      * @param schemaVersion Schema version number
      * @param structuralHash Structural hash from computeStructuralHash

@@ -10,6 +10,7 @@
 #include "MessageSerializer.h"
 
 #include <kj/array.h>
+#include <kj/io.h>
 #include <zstd.h>
 
 namespace EntropyEngine
@@ -19,14 +20,10 @@ namespace Networking
 
 Result<std::vector<uint8_t>> serialize(capnp::MessageBuilder& builder) {
     try {
-        // Serialize to flat array
-        kj::Array<capnp::word> words = capnp::messageToFlatArray(builder);
-
-        // Convert to byte vector
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(words.begin());
-        size_t byteSize = words.size() * sizeof(capnp::word);
-
-        std::vector<uint8_t> result(bytes, bytes + byteSize);
+        const size_t wordCount = capnp::computeSerializedSizeInWords(builder);
+        std::vector<uint8_t> result(wordCount * sizeof(capnp::word));
+        kj::ArrayOutputStream stream(kj::arrayPtr(result.data(), result.size()));
+        capnp::writeMessage(stream, builder);
         return Result<std::vector<uint8_t>>::ok(std::move(result));
 
     } catch (const std::exception& e) {

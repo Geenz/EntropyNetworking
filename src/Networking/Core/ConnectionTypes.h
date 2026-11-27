@@ -18,7 +18,9 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -26,10 +28,13 @@
 namespace EntropyEngine::Networking
 {
 
+/// Session protocol version advertised by discovery and offered in the handshake.
+inline constexpr uint32_t SESSION_PROTOCOL_VERSION = 1;
+
 // Default configuration constants
 static constexpr size_t DEFAULT_MAX_MESSAGE_SIZE = 16ull * 1024ull * 1024ull;          // 16 MiB
 static constexpr size_t DEFAULT_XPC_MAX_MESSAGE_SIZE = 64ull * 1024ull * 1024ull;      // 64 MiB
-static constexpr int DEFAULT_WEBRTC_MAX_MESSAGE_SIZE = 256 * 1024;                     // 256 KiB
+static constexpr int DEFAULT_WEBRTC_MAX_MESSAGE_SIZE = 1024 * 1024 + 68 * 1024;  // Contract descriptor and framing
 static constexpr size_t DEFAULT_SHARED_MEMORY_REGION_SIZE = 4ull * 1024ull * 1024ull;  // 4 MiB
 static constexpr size_t CHUNKED_DOWNLOAD_THRESHOLD = 192ull * 1024ull;                 // 192 KiB
 static constexpr size_t CHUNKED_DOWNLOAD_CHUNK_SIZE = 128ull * 1024ull;                // 128 KiB
@@ -111,6 +116,17 @@ struct ConnectionStats
 
     // Default constructor
     ConnectionStats() = default;
+};
+
+/**
+ * @brief The process on the other end of a local connection
+ */
+struct PeerProcess
+{
+    uint32_t processId = 0;
+    std::string executablePath;    ///< UTF-8, for display
+    std::string verificationPath;  ///< Opens the exact file the peer runs while any copy lives; empty means executablePath
+    std::shared_ptr<const void> verificationHold;  ///< Owns what verificationPath names; empty when nothing is held
 };
 
 /**

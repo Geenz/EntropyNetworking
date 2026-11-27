@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <random>
@@ -27,6 +28,36 @@ protected:
     DavTree tree;
     std::unique_ptr<MiniDavServer> server;
 };
+
+TEST_F(HttpClientStreamingFixture, StreamOutlivesClient) {
+    HttpRequest req;
+    req.scheme = "http";
+    req.host = "127.0.0.1:" + std::to_string(server->port());
+    req.path = "/dav/hello.txt";
+    req.headers["Range"] = "bytes=0-4";
+
+    StreamOptions opts;
+    opts.totalDeadline = std::chrono::seconds(2);
+    auto handle = [&] {
+        HttpClient client;
+        client.setUseSystemProxy(false);
+        return client.executeStream(req, opts);
+    }();
+
+    ASSERT_TRUE(handle.waitForHeaders(std::chrono::seconds(2)));
+    ASSERT_FALSE(handle.failed()) << handle.getFailureReason();
+    EXPECT_EQ(handle.getStatusCode(), 206);
+
+    std::array<uint8_t, 16> chunk{};
+    std::string body;
+    while (!handle.isDone() && !handle.failed()) {
+        auto count = handle.read(chunk.data(), chunk.size());
+        body.append(reinterpret_cast<const char*>(chunk.data()), count);
+    }
+
+    EXPECT_FALSE(handle.failed()) << handle.getFailureReason();
+    EXPECT_EQ(body, "hello");
+}
 
 // Ensure pause/resume works: tiny consumer buffer and tiny stream buffer to force CURL_WRITEFUNC_PAUSE
 TEST_F(HttpClientStreamingFixture, StreamingBackpressure_PauseResume) {

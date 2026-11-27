@@ -19,14 +19,17 @@
 
 #include <EntropyCore.h>
 
+#include <array>
 #include <atomic>
 #include <format>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../Core/ConnectionTypes.h"
@@ -55,7 +58,7 @@ namespace EntropyEngine::Networking
 class NetworkConnection : public Core::EntropyObject
 {
 public:
-    using MessageCallback = std::function<void(const std::vector<uint8_t>&)>;  ///< Callback for received messages
+    using MessageCallback = std::function<void(std::vector<uint8_t>)>;  ///< Callback receiving ownership of message bytes
     using StateCallback = std::function<void(ConnectionState)>;                ///< Callback for state changes
     using ChannelMessageCallback = std::function<void(const std::string& channel, const std::vector<uint8_t>&)>;
 
@@ -117,6 +120,20 @@ public:
     virtual Result<void> trySend(const std::vector<uint8_t>& data) {
         (void)data;
         return Result<void>::err(NetworkError::InvalidParameter, "trySend not supported by this backend");
+    }
+
+    /**
+     * @brief Reports the process on the other end of an accepted local connection
+     * @return Process id and executable path, or nullopt when the backend cannot tell
+     */
+    virtual std::optional<PeerProcess> getPeerProcess() const {
+        return std::nullopt;
+    }
+
+    /// Derives an admission binding from connected transport identities, ordered presenter then receiver.
+    [[nodiscard]] virtual Result<std::array<uint8_t, 32>> contractChannelBinding(bool /*localIsPresenter*/) const {
+        return Result<std::array<uint8_t, 32>>::err(NetworkError::HandshakeFailed,
+                                                    "Transport provides no contract channel binding");
     }
 
     // =========================================================================
@@ -259,7 +276,7 @@ protected:
      * flag to prevent use-after-free during destruction.
      * @param data Received message bytes
      */
-    void onMessageReceived(const std::vector<uint8_t>& data) noexcept {
+    void onMessageReceived(std::vector<uint8_t> data) noexcept {
         // Check shutdown flag first (fast path)
         // Hot path: removed per-message DEBUG logging (was killing throughput at scale)
         bool shutdown1 = _callbacksShutdown.load(std::memory_order_acquire);
@@ -293,7 +310,7 @@ protected:
         }
 
         if (cb) {
-            cb(data);  // invoke outside lock
+            cb(std::move(data));  // invoke outside lock
         }
 
         // Counter decrements here via RAII, ensuring destructor waits
@@ -349,7 +366,7 @@ protected:
      * @param channel Channel name the message arrived on
      * @param data Received message bytes
      */
-    void onChannelMessageReceived(const std::string& channel, const std::vector<uint8_t>& data) noexcept {
+    void onChannelMessageReceived(const std::string& channel, std::vector<uint8_t> data) noexcept {
         if (_callbacksShutdown.load(std::memory_order_acquire)) {
             return;
         }
@@ -379,7 +396,7 @@ protected:
         if (cb) {
             ENTROPY_LOG_DEBUG(
                 std::format("onChannelMessageReceived: Dispatching '{}' ({} bytes) to callback", channel, data.size()));
-            cb(data);
+            cb(std::move(data));
         } else {
             ENTROPY_LOG_WARNING(
                 std::format("onChannelMessageReceived: No callback registered for channel '{}' ({} bytes dropped)",

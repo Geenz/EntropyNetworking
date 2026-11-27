@@ -101,8 +101,9 @@ public:
      *
      * @param connectedPipe HANDLE from CreateNamedPipe + ConnectNamedPipe
      * @param peerInfo Identifier for logging/debugging
+     * @param rejectsRemoteClients Whether the handle was created with PIPE_REJECT_REMOTE_CLIENTS
      */
-    NamedPipeConnection(HANDLE connectedPipe, std::string peerInfo);
+    NamedPipeConnection(HANDLE connectedPipe, std::string peerInfo, bool rejectsRemoteClients = false);
 #endif
 
     /**
@@ -130,6 +131,10 @@ public:
         return ConnectionType::Local;
     }
     ConnectionStats getStats() const override;
+    std::optional<PeerProcess> getPeerProcess() const override {
+        return _peerProcess;
+    }
+    [[nodiscard]] Result<std::array<uint8_t, 32>> contractChannelBinding(bool localIsPresenter) const override;
 
     /**
      * @brief Starts the receive thread for adopted connections
@@ -172,6 +177,8 @@ private:
     std::string normalizePipeName(std::string name) const;
 
     std::string _pipeName;  ///< Pipe name for client connections
+    std::optional<PeerProcess> _peerProcess;  // Set once by the accepting constructor
+    std::atomic<uint32_t> _contractPeerPid{0};
 #ifdef _WIN32
     HANDLE _pipe{INVALID_HANDLE_VALUE};  ///< Pipe handle
 #endif

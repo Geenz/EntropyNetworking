@@ -91,6 +91,10 @@ protected:
             if (serverConn.valid()) {
                 serverSession = serverSessMgr->createSession(serverConn);
             }
+
+            if (serverSession.valid()) {
+                serverSessMgr->startSession(serverSession);
+            }
         });
 
         // Connect client
@@ -119,6 +123,10 @@ protected:
             return false;
         }
 
+        if (clientSessMgr->startSession(clientSession).failed()) {
+            return false;
+        }
+
         // Wait for connections to establish
         for (int i = 0; i < 100 && (!clientSession.isConnected() || !serverSession.isConnected()); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -129,7 +137,7 @@ protected:
 
     bool performHandshake() {
         // Client initiates handshake
-        auto result = clientSessMgr->setHandshakeCallback(clientSession, [](const std::string&, const std::string&) {});
+        auto result = clientSessMgr->setHandshakeCallback(clientSession, [](const std::string&, const std::string&, const std::vector<uint8_t>&, const std::vector<uint8_t>&, const std::string&) {});
 
         // Get underlying NetworkSession and perform handshake
         auto& clientReg = clientSession.getPropertyRegistry();

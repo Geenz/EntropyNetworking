@@ -60,8 +60,21 @@ TEST(ComponentSchemaTests, ComputeStructuralHash_DifferentOrder) {
     auto hash1 = ComponentSchema::computeStructuralHash(properties1);
     auto hash2 = ComponentSchema::computeStructuralHash(properties2);
 
-    // With canonical string hashing, properties are sorted by name
-    // So different input orders produce the SAME hash (order-independent)
+    // Declaration order is part of the hash, so reordering changes it
+    EXPECT_NE(hash1, hash2);
+}
+
+TEST(ComponentSchemaTests, ComputeStructuralHash_IgnoresLayout) {
+    std::vector<PropertyDefinition> properties1 = {{"position", PropertyType::Vec3, 0, 12},
+                                                   {"name", PropertyType::String, 12, 32}};
+
+    std::vector<PropertyDefinition> properties2 = {{"position", PropertyType::Vec3, 0, 16},
+                                                   {"name", PropertyType::String, 16, 40}};
+
+    auto hash1 = ComponentSchema::computeStructuralHash(properties1);
+    auto hash2 = ComponentSchema::computeStructuralHash(properties2);
+
+    // Offsets and sizes differ by platform and build, so they never reach the hash
     EXPECT_EQ(hash1, hash2);
 }
 
@@ -202,7 +215,7 @@ TEST(ComponentSchemaTests, TestVector_SimpleTransform) {
     // Verify canonical string format
     // NOTE: appId is NOT included in canonical string (metadata only, not part of type identity)
     std::string canonical = result.value.toCanonicalString();
-    EXPECT_EQ(canonical, "Transform@1{position:Vec3:0:12,rotation:Quat:12:16}");
+    EXPECT_EQ(canonical, "Transform@1{position:Vec3,rotation:Quat}");
 
     // Document the computed hashes (these are reference values)
     EXPECT_FALSE(result.value.structuralHash.isNull());
@@ -221,9 +234,9 @@ TEST(ComponentSchemaTests, TestVector_Physics) {
 
     ASSERT_TRUE(result.success());
 
-    // Verify canonical string (properties sorted alphabetically)
+    // Verify canonical string (properties in declaration order)
     std::string canonical = result.value.toCanonicalString();
-    EXPECT_EQ(canonical, "RigidBody@2{acceleration:Vec3:16:12,mass:Float32:0:4,velocity:Vec3:4:12}");
+    EXPECT_EQ(canonical, "RigidBody@2{mass:Float32,velocity:Vec3,acceleration:Vec3}");
 
     EXPECT_TRUE(result.value.isPublic);
 }
@@ -237,7 +250,7 @@ TEST(ComponentSchemaTests, TestVector_SingleProperty) {
     ASSERT_TRUE(result.success());
 
     std::string canonical = result.value.toCanonicalString();
-    EXPECT_EQ(canonical, "Health@1{health:Int32:0:4}");
+    EXPECT_EQ(canonical, "Health@1{health:Int32}");
 }
 
 TEST(ComponentSchemaTests, TestVector_ComplexSchema) {
@@ -252,15 +265,15 @@ TEST(ComponentSchemaTests, TestVector_ComplexSchema) {
 
     ASSERT_TRUE(result.success());
 
-    // Properties should be sorted alphabetically in canonical form
+    // Properties keep declaration order in canonical form
     std::string canonical = result.value.toCanonicalString();
     EXPECT_EQ(canonical,
-              "Drawable@3{id:Int64:0:8,layer:Int32:116:4,name:String:8:64,"
-              "position:Vec3:72:12,rotation:Quat:84:16,scale:Vec3:100:12,visible:Bool:112:1}");
+              "Drawable@3{id:Int64,name:String,position:Vec3,rotation:Quat,"
+              "scale:Vec3,visible:Bool,layer:Int32}");
 }
 
 TEST(ComponentSchemaTests, TestVector_PropertyOrdering) {
-    // Test Vector 5: Verify that input order doesn't affect canonical form
+    // Test Vector 5: Verify that input order is part of the canonical form
     std::vector<PropertyDefinition> props1 = {{"z_last", PropertyType::Float32, 0, 4},
                                               {"a_first", PropertyType::Float32, 4, 4},
                                               {"m_middle", PropertyType::Float32, 8, 4}};
@@ -275,13 +288,14 @@ TEST(ComponentSchemaTests, TestVector_PropertyOrdering) {
     ASSERT_TRUE(result1.success());
     ASSERT_TRUE(result2.success());
 
-    // Both should produce identical canonical strings (alphabetically sorted)
-    EXPECT_EQ(result1.value.toCanonicalString(), result2.value.toCanonicalString());
-    EXPECT_EQ(result1.value.toCanonicalString(), "Test@1{a_first:Float32:4:4,m_middle:Float32:8:4,z_last:Float32:0:4}");
+    // Each keeps its declaration order, so the canonical strings differ
+    EXPECT_NE(result1.value.toCanonicalString(), result2.value.toCanonicalString());
+    EXPECT_EQ(result1.value.toCanonicalString(), "Test@1{z_last:Float32,a_first:Float32,m_middle:Float32}");
+    EXPECT_EQ(result2.value.toCanonicalString(), "Test@1{a_first:Float32,m_middle:Float32,z_last:Float32}");
 
-    // And identical hashes
-    EXPECT_EQ(result1.value.structuralHash, result2.value.structuralHash);
-    EXPECT_EQ(result1.value.typeHash, result2.value.typeHash);
+    // And so do the hashes
+    EXPECT_NE(result1.value.structuralHash, result2.value.structuralHash);
+    EXPECT_NE(result1.value.typeHash, result2.value.typeHash);
 }
 
 TEST(ComponentSchemaTests, TestVector_ASCIIIdentifiers) {
@@ -298,8 +312,8 @@ TEST(ComponentSchemaTests, TestVector_ASCIIIdentifiers) {
 
     std::string canonical = result.value.toCanonicalString();
     EXPECT_EQ(canonical,
-              "Test_Component@1{PascalCase:Int32:12:4,_private:Int32:0:4,"
-              "camelCase:Int32:8:4,snake_case:Int32:4:4,with123numbers:Int32:16:4}");
+              "Test_Component@1{_private:Int32,snake_case:Int32,"
+              "camelCase:Int32,PascalCase:Int32,with123numbers:Int32}");
 }
 
 TEST(ComponentSchemaTests, TestVector_VersionDifferentiation) {
@@ -324,9 +338,9 @@ TEST(ComponentSchemaTests, TestVector_VersionDifferentiation) {
     EXPECT_NE(v1.value.typeHash, v3.value.typeHash);
 
     // Canonical strings differ by version number
-    EXPECT_EQ(v1.value.toCanonicalString(), "Component@1{value:Float32:0:4}");
-    EXPECT_EQ(v2.value.toCanonicalString(), "Component@2{value:Float32:0:4}");
-    EXPECT_EQ(v3.value.toCanonicalString(), "Component@3{value:Float32:0:4}");
+    EXPECT_EQ(v1.value.toCanonicalString(), "Component@1{value:Float32}");
+    EXPECT_EQ(v2.value.toCanonicalString(), "Component@2{value:Float32}");
+    EXPECT_EQ(v3.value.toCanonicalString(), "Component@3{value:Float32}");
 }
 
 // ============================================================================

@@ -51,6 +51,9 @@ public:
 private:
     std::wstring toWide(const std::string& s) const;
     std::string normalizePipeName(std::string name) const;
+#ifdef _WIN32
+    HANDLE createPipeInstance(bool first) const;
+#endif
 
     ConnectionManager* _connMgr;
     std::string _pipeName;

@@ -23,54 +23,58 @@ SessionManager* SessionHandle::manager() const {
 Result<void> SessionHandle::sendEntityCreated(uint64_t entityId, const std::string& appId, const std::string& typeName,
                                               uint64_t parentId,
                                               const std::vector<NetworkSession::ComponentGroupData>& components,
-                                              uint64_t targetSceneId, const std::string& entityName) const {
+                                              uint64_t targetSceneId, const std::string& entityName,
+                                              const std::string& entityUuid) const {
     auto* mgr = manager();
     if (!mgr) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
-    return mgr->sendEntityCreated(*this, entityId, appId, typeName, parentId, components, targetSceneId, entityName);
+    return mgr->sendEntityCreated(*this, entityId, appId, typeName, parentId, components, targetSceneId, entityName,
+                                  entityUuid);
 }
 
-Result<void> SessionHandle::sendEntityDestroyed(uint64_t entityId) const {
+Result<void> SessionHandle::sendEntityDestroyed(uint64_t entityId, uint64_t actionNumber) const {
     auto* mgr = manager();
     if (!mgr) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
-    return mgr->sendEntityDestroyed(*this, entityId);
+    return mgr->sendEntityDestroyed(*this, entityId, actionNumber);
 }
 
 Result<void> SessionHandle::sendComponentAdded(uint64_t entityId,
-                                               const NetworkSession::ComponentGroupData& component) const {
+                                                const NetworkSession::ComponentGroupData& component,
+                                                uint64_t actionNumber, uint64_t componentRevision) const {
     auto* mgr = manager();
     if (!mgr) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
-    return mgr->sendComponentAdded(*this, entityId, component);
+    return mgr->sendComponentAdded(*this, entityId, component, actionNumber, componentRevision);
 }
 
-Result<void> SessionHandle::sendComponentRemoved(uint64_t entityId, ComponentTypeHash typeHash) const {
+Result<void> SessionHandle::sendComponentRemoved(uint64_t entityId, ComponentTypeHash typeHash, uint64_t actionNumber, uint64_t componentRevision) const {
     auto* mgr = manager();
     if (!mgr) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
-    return mgr->sendComponentRemoved(*this, entityId, typeHash);
+    return mgr->sendComponentRemoved(*this, entityId, typeHash, actionNumber, componentRevision);
 }
 
 Result<void> SessionHandle::sendCreateNodeResponse(uint32_t requestId, uint64_t nodeId, bool success,
-                                                   const std::string& errorMessage) const {
+                                                    const std::string& errorMessage, const std::string& entityUuid) const {
     auto* mgr = manager();
     if (!mgr) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
-    return mgr->sendCreateNodeResponse(*this, requestId, nodeId, success, errorMessage);
+    return mgr->sendCreateNodeResponse(*this, requestId, nodeId, success, errorMessage, entityUuid);
 }
 
-Result<void> SessionHandle::sendPropertyUpdate(PropertyHash hash, PropertyType type, const PropertyValue& value) const {
+Result<void> SessionHandle::sendPropertyUpdate(PropertyHash hash, PropertyType type, const PropertyValue& value,
+                                               uint64_t revision, uint64_t actionNumber, bool preview) const {
     auto* mgr = manager();
     if (!mgr) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
-    return mgr->sendPropertyUpdate(*this, hash, type, value);
+    return mgr->sendPropertyUpdate(*this, hash, type, value, revision, actionNumber, preview);
 }
 
 Result<void> SessionHandle::sendPropertyUpdateBatch(const std::vector<uint8_t>& batchData) const {
@@ -89,12 +93,82 @@ Result<void> SessionHandle::sendSceneSnapshot(const std::vector<uint8_t>& snapsh
     return mgr->sendSceneSnapshot(*this, snapshotData);
 }
 
+Result<void> SessionHandle::sendContractStateSnapshot(const NetworkSession::ContractStateSnapshot& snapshot) const {
+    auto* sessionManager = manager();
+
+    if (!sessionManager) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return sessionManager->sendContractStateSnapshot(*this, snapshot);
+}
+
+Result<void> SessionHandle::sendContractStateStream(const NetworkSession::ContractStateStreamFrame& frame) const {
+    auto* sessionManager = manager();
+    if (!sessionManager) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return sessionManager->sendContractStateStream(*this, frame);
+}
+
+Result<void> SessionHandle::sendContractCommand(const NetworkSession::ContractCommandFrame& frame) const {
+    auto* sessionManager = manager();
+    if (!sessionManager) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return sessionManager->sendContractCommand(*this, frame);
+}
+
+Result<void> SessionHandle::sendContractAssetRequest(const NetworkSession::ContractAssetRequest& request) const {
+    auto* sessionManager = manager();
+    if (!sessionManager) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+    return sessionManager->sendContractAssetRequest(*this, request);
+}
+
+Result<void> SessionHandle::sendContractAssetResponse(const NetworkSession::ContractAssetResponse& response) const {
+    auto* sessionManager = manager();
+    if (!sessionManager) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+    return sessionManager->sendContractAssetResponse(*this, response);
+}
+
+Result<void> SessionHandle::sendPortalAssetRangeRequest(const NetworkSession::PortalAssetRangeRequest& request) const {
+    auto* sessionManager = manager();
+    if (!sessionManager) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return sessionManager->sendPortalAssetRangeRequest(*this, request);
+}
+
+Result<void> SessionHandle::sendPortalAssetRangeResponse(const NetworkSession::ContractAssetResponse& response) const {
+    auto* sessionManager = manager();
+    if (!sessionManager) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return sessionManager->sendPortalAssetRangeResponse(*this, response);
+}
+
 Result<void> SessionHandle::sendHeartbeat() const {
     auto* mgr = manager();
     if (!mgr) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
     return mgr->sendHeartbeat(*this);
+}
+
+Result<void> SessionHandle::sendHeartbeat(uint64_t timestamp) const {
+    auto* mgr = manager();
+    if (!mgr) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+    return mgr->sendHeartbeat(*this, timestamp);
 }
 
 // Asset protocol operations
@@ -297,15 +371,79 @@ Result<void> SessionHandle::sendPermissionRequestCancelled(uint64_t requestId, P
     return mgr->sendPermissionRequestCancelled(*this, requestId, key);
 }
 
+Result<void> SessionHandle::sendSceneEditPermissionResponse(uint64_t requestId, uint64_t respondingSessionId,
+                                                            bool granted, bool isNewGrant) const {
+    auto* mgr = manager();
+
+    if (!mgr) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return mgr->sendSceneEditPermissionResponse(*this, requestId, respondingSessionId, granted, isNewGrant);
+}
+
+// Collaborative edit action operations
+
+Result<void> SessionHandle::sendActionOutcome(const NetworkSession::ActionOutcomeData& outcome) const {
+    auto* mgr = manager();
+
+    if (!mgr) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return mgr->sendActionOutcome(*this, outcome);
+}
+
+Result<void> SessionHandle::sendActionStatusRequest(const NetworkSession::ActionStatusRequestData& request) const {
+    auto* mgr = manager();
+
+    if (!mgr) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return mgr->sendActionStatusRequest(*this, request);
+}
+
+Result<void> SessionHandle::sendVoteRequest(const NetworkSession::VoteRequestData& request) const {
+    auto* mgr = manager();
+
+    if (!mgr) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return mgr->sendVoteRequest(*this, request);
+}
+
+Result<void> SessionHandle::sendVoteAnswer(uint64_t voteId, bool possible) const {
+    auto* mgr = manager();
+
+    if (!mgr) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return mgr->sendVoteAnswer(*this, voteId, possible);
+}
+
+Result<void> SessionHandle::sendPropertyRevisionSnapshot(
+    const std::vector<NetworkSession::PropertyRevisionData>& revisions) const {
+    auto* mgr = manager();
+
+    if (!mgr) {
+        return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
+    }
+
+    return mgr->sendPropertyRevisionSnapshot(*this, revisions);
+}
+
 // Spatial anchoring operations
 
 Result<void> SessionHandle::sendRegisterLandmarkRequest(uint64_t requestId,
-                                                        const std::vector<uint8_t>& definitionMsgData) const {
+                                                        const EntropyShared::Spatial::TrackableDefinition& definition) const {
     auto* mgr = manager();
     if (!mgr) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
-    return mgr->sendRegisterLandmarkRequest(*this, requestId, definitionMsgData);
+    return mgr->sendRegisterLandmarkRequest(*this, requestId, definition);
 }
 
 Result<void> SessionHandle::sendRegisterLandmarkResponse(uint64_t requestId, bool success, uint64_t landmarkId,
@@ -361,12 +499,16 @@ Result<void> SessionHandle::sendLandmarkSnapshot(const std::vector<uint8_t>& sna
     return mgr->sendLandmarkSnapshot(*this, snapshotData);
 }
 
-Result<void> SessionHandle::performHandshake(const std::string& clientType, const std::string& clientId) const {
+Result<void> SessionHandle::performHandshake(const std::string& clientType, const std::string& clientId,
+                                             const std::vector<uint8_t>& launchId,
+                                             const std::vector<uint8_t>& instanceToken,
+                                             const std::string& manifest,
+                                             const std::vector<uint8_t>& contractExchange) const {
     auto* mgr = manager();
     if (!mgr) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
-    return mgr->performHandshake(*this, clientType, clientId);
+    return mgr->performHandshake(*this, clientType, clientId, launchId, instanceToken, manifest, contractExchange);
 }
 
 bool SessionHandle::isConnected() const {

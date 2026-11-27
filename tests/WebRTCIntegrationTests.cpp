@@ -43,6 +43,8 @@ TEST(WebRTCIntegrationTests, TwoPeerConnect) {
     WebRTCConnection peer1(config1, callbacks1);
     WebRTCConnection peer2(config2, callbacks2);
 
+    EXPECT_TRUE(peer1.contractChannelBinding(true).failed());
+
     // Register peers with signaling helper
     signaling.setPeers(&peer1, &peer2);
 
@@ -96,6 +98,15 @@ TEST(WebRTCIntegrationTests, TwoPeerConnect) {
     EXPECT_TRUE(peer1.isConnected());
     EXPECT_TRUE(peer2.isConnected());
 
+    const auto presenterBinding = peer1.contractChannelBinding(true);
+    const auto receiverBinding = peer2.contractChannelBinding(false);
+    const auto reversedBinding = peer2.contractChannelBinding(true);
+    ASSERT_TRUE(presenterBinding.success()) << presenterBinding.errorMessage;
+    ASSERT_TRUE(receiverBinding.success()) << receiverBinding.errorMessage;
+    ASSERT_TRUE(reversedBinding.success()) << reversedBinding.errorMessage;
+    EXPECT_EQ(presenterBinding.value, receiverBinding.value);
+    EXPECT_NE(presenterBinding.value, reversedBinding.value);
+
     // Verify signaling was exchanged
     EXPECT_GE(signaling.getDescriptionsExchanged(), 2) << "Should have exchanged offer and answer";
     EXPECT_GT(signaling.getCandidatesExchanged(), 0) << "Should have exchanged ICE candidates";
@@ -117,9 +128,7 @@ TEST(WebRTCIntegrationTests, TwoPeerConnect) {
             msgState->gotMessage = true;
         });
 
-        // Send message from peer1 to peer2
-        std::string testMessage = "Hello from peer1";
-        std::vector<uint8_t> sendData(testMessage.begin(), testMessage.end());
+        const std::vector<uint8_t> sendData(DEFAULT_WEBRTC_MAX_MESSAGE_SIZE, 0x6d);
 
         auto sendResult = peer1.send(sendData);
         ASSERT_TRUE(sendResult.success()) << sendResult.errorMessage;
@@ -278,6 +287,9 @@ TEST(WebRTCIntegrationTests, TwoPeerReconnection) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     ASSERT_TRUE(a.isConnected() && b.isConnected());
 
+    const auto initialBinding = a.contractChannelBinding(true);
+    ASSERT_TRUE(initialBinding.success()) << initialBinding.errorMessage;
+
     // Smoke messaging
     std::atomic<bool> bGot{false};
     b.setMessageCallback([&](const std::vector<uint8_t>& d) { bGot = (std::string(d.begin(), d.end()) == "ping"); });
@@ -312,6 +324,10 @@ TEST(WebRTCIntegrationTests, TwoPeerReconnection) {
     ASSERT_TRUE(a.send(std::vector<uint8_t>{'p', 'o', 'n', 'g'}).success());
     for (int i = 0; i < 50 && !bGot.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20));
     EXPECT_TRUE(bGot.load());
+
+    const auto restartedBinding = b.contractChannelBinding(false);
+    ASSERT_TRUE(restartedBinding.success()) << restartedBinding.errorMessage;
+    EXPECT_EQ(initialBinding.value, restartedBinding.value);
 
     // 4) Second ICE restart cycle to verify repeatability
     aUp = bUp = false;

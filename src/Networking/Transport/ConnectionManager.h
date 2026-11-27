@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "../Core/ConnectionTypes.h"
@@ -214,6 +215,13 @@ public:
     ConnectionType getConnectionType(const ConnectionHandle& handle) const;
 
     /**
+     * @brief Gets the peer process of a local connection (called by handle.getPeerProcess())
+     * @param handle Connection handle
+     * @return Peer process, or nullopt when the backend cannot tell
+     */
+    std::optional<PeerProcess> getPeerProcess(const ConnectionHandle& handle) const;
+
+    /**
      * @brief Validates handle (called by handle.valid())
      * @param handle Connection handle
      * @return true if handle is valid and refers to allocated connection
@@ -226,7 +234,7 @@ public:
      * @param callback Function called when messages are received
      */
     void setMessageCallback(const ConnectionHandle& handle,
-                            std::function<void(const std::vector<uint8_t>&)> callback) noexcept;
+                            NetworkConnection::MessageCallback callback) noexcept;
 
     /**
      * @brief Sets state callback (called by handle.setStateCallback())
@@ -284,6 +292,13 @@ public:
 private:
     /// Sentinel value for invalid slot index
     static constexpr uint32_t INVALID_INDEX = ~0u;
+    static constexpr size_t MAX_PENDING_MESSAGES = 32;
+    static constexpr size_t MAX_PENDING_BYTES = DEFAULT_XPC_MAX_MESSAGE_SIZE;
+    static constexpr size_t MAX_TOTAL_PENDING_RECEIVE_BYTES = 256ull * 1024 * 1024;
+    inline static std::atomic<size_t> sPendingReceiveBytes{0};
+
+    static bool tryReservePendingReceiveBytes(size_t bytes) noexcept;
+    static void releasePendingReceiveBytes(size_t bytes) noexcept;
 
     /**
      * @brief Internal storage for a connection slot
@@ -300,13 +315,15 @@ private:
 
         // User-provided callbacks (set via ConnectionHandle); accessed via atomic_load/atomic_store on shared_ptr for
         // lock-free fanout
-        std::shared_ptr<std::function<void(const std::vector<uint8_t>&)>> userMessageCb;  ///< User message callback
+        std::shared_ptr<NetworkConnection::MessageCallback> userMessageCb;  ///< User message callback
         std::shared_ptr<std::function<void(ConnectionState)>> userStateCb;                ///< User state callback
 
-        // Message queue for late-subscriber pattern and race condition prevention
-        // TODO(future): Evolve to event sourcing - persist queue for scene replay
-        std::vector<std::vector<uint8_t>> pendingMessages;  ///< Messages received before callback was registered
-        std::mutex pendingMsgMutex;                         ///< Protects pendingMessages queue
+        // Late arrivals stay queued until the subscriber finishes draining.
+        std::vector<std::vector<uint8_t>> pendingMessages;
+        size_t pendingMessageBytes = 0;
+        std::shared_ptr<NetworkConnection::MessageCallback> pendingMessageCb;
+        std::optional<size_t> pendingArrivalsDuringDrain;
+        std::mutex pendingMsgMutex;
 
         std::mutex mutex;  ///< Per-slot mutex for connection operations
     };
@@ -321,6 +338,7 @@ private:
 
     // Centralized state publish + metrics de-duplication
     void handleStatePublish(uint32_t index, ConnectionState newState) noexcept;
+    void handleMessageReceived(uint32_t index, uint32_t generation, std::vector<uint8_t> data) noexcept;
 
     // Slot allocation
     uint32_t allocateSlot();
@@ -331,6 +349,7 @@ private:
     std::unique_ptr<NetworkConnection> createRemoteBackend(const ConnectionConfig& config);
 
     friend class ConnectionHandle;
+    friend class NetworkSession;
     friend class SessionManager;
 
     // Lightweight aggregate metrics counters (atomic)

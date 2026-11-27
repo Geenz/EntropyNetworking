@@ -57,20 +57,16 @@ bool isAsciiIdentifier(const std::string& str) {
 }  // anonymous namespace
 
 PropertyHash ComponentSchema::computeStructuralHash(const std::vector<PropertyDefinition>& properties) {
-    // Sort properties by name (ASCII lexicographic order)
-    auto sortedProps = properties;
-    std::sort(sortedProps.begin(), sortedProps.end(),
-              [](const PropertyDefinition& a, const PropertyDefinition& b) { return a.name < b.name; });
-
-    // Build canonical string for properties: prop1:type1:offset1:size1,prop2:...
+    // Declaration order, "name:Type" only: offsets and sizes differ by platform and build, so they stay out.
     std::ostringstream oss;
-    for (size_t i = 0; i < sortedProps.size(); ++i) {
-        if (i > 0) {
+
+    for (size_t index = 0; index < properties.size(); ++index) {
+        if (index > 0) {
             oss << ",";
         }
 
-        const auto& prop = sortedProps[i];
-        oss << prop.name << ":" << propertyTypeToString(prop.type) << ":" << prop.offset << ":" << prop.size;
+        const auto& prop = properties[index];
+        oss << prop.name << ":" << propertyTypeToString(prop.type);
     }
 
     std::string canonical = oss.str();
@@ -319,23 +315,18 @@ Result<void> ComponentSchema::canReadFrom(const ComponentSchema& other) const {
 }
 
 std::string ComponentSchema::toCanonicalString() const {
-    // Sort properties by name (ASCII lexicographic order)
-    auto sortedProps = properties;
-    std::sort(sortedProps.begin(), sortedProps.end(),
-              [](const PropertyDefinition& a, const PropertyDefinition& b) { return a.name < b.name; });
-
-    // Build canonical string: {componentName}@{version}{prop:type:offset:size,...}
+    // Build canonical string: {componentName}@{version}{prop:type,...} in declaration order
     // NOTE: appId is NOT included for consistency with computeTypeHash()
     std::ostringstream oss;
     oss << componentName << "@" << schemaVersion << "{";
 
-    for (size_t i = 0; i < sortedProps.size(); ++i) {
-        if (i > 0) {
+    for (size_t index = 0; index < properties.size(); ++index) {
+        if (index > 0) {
             oss << ",";
         }
 
-        const auto& prop = sortedProps[i];
-        oss << prop.name << ":" << propertyTypeToString(prop.type) << ":" << prop.offset << ":" << prop.size;
+        const auto& prop = properties[index];
+        oss << prop.name << ":" << propertyTypeToString(prop.type);
     }
 
     oss << "}";

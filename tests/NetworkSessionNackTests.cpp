@@ -120,12 +120,12 @@ protected:
         });
 
         // Perform handshakes - they will exchange and process via NetworkSession's built-in handling
-        auto clientHandshakeRes = clientSession->performHandshake("TestClient", "client-1");
+        auto clientHandshakeRes = clientSession->performHandshake("TestClient", "client-1", std::vector<uint8_t>(16, 0x01));
         if (!clientHandshakeRes.success()) {
             return false;
         }
 
-        auto serverHandshakeRes = serverSession->performHandshake("TestServer", "server-1");
+        auto serverHandshakeRes = serverSession->performHandshake("TestServer", "server-1", std::vector<uint8_t>(16, 0x02));
         if (!serverHandshakeRes.success()) {
             return false;
         }

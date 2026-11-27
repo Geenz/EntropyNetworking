@@ -89,6 +89,7 @@ public:
         return ConnectionType::Local;
     }
     ConnectionStats getStats() const override;
+    std::optional<PeerProcess> getPeerProcess() const override;
 
     // XPC-specific request/response API (Apple-only)
 #if defined(__APPLE__)

@@ -31,7 +31,7 @@ namespace Networking
 /**
  * @brief Property type enumeration
  *
- * Matches the PropertyType enum in entropy.capnp
+ * Matches the PropertyType enum in PlatformTypes.capnp
  */
 enum class PropertyType
 {

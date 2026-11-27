@@ -26,70 +26,69 @@ void HttpClient::initGlobalCurl() {
     std::call_once(initFlag, []() { curl_global_init(CURL_GLOBAL_ALL); });
 }
 
-namespace
-{
-// libcurl share locking callbacks
-static void curlShareLock(CURL* /*handle*/, curl_lock_data data, curl_lock_access /*access*/, void* userptr) {
-    auto* locks = static_cast<std::array<std::mutex, CURL_LOCK_DATA_LAST>*>(userptr);
-    (*locks)[data].lock();
-}
-static void curlShareUnlock(CURL* /*handle*/, curl_lock_data data, void* userptr) {
-    auto* locks = static_cast<std::array<std::mutex, CURL_LOCK_DATA_LAST>*>(userptr);
-    (*locks)[data].unlock();
+namespace {
+constexpr char HEADER_ALLOCATION_FAILURE[] = "Failed to allocate curl request headers";
+
+using CurlHeaders = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
+
+bool appendCurlHeader(CurlHeaders& headers, const char* header) {
+    auto* appended = curl_slist_append(headers.get(), header);
+    if (!appended) {
+        return false;
+    }
+
+    static_cast<void>(headers.release());
+    headers.reset(appended);
+    return true;
 }
 }  // namespace
 
-HttpClient::HttpClient() : _connectionShare(nullptr) {
+void HttpClient::CurlHandleDeleter::operator()(CURL* curl) const noexcept {
+    curl_easy_reset(curl);
+    curl_easy_cleanup(curl);
+}
+
+HttpClient::HttpClient() : _proxyResolver(std::make_shared<DefaultProxyResolver>()) {
     initGlobalCurl();
-
-    // Default proxy resolver (env + system) - initialized under mutex for thread safety
-    {
-        std::lock_guard<std::mutex> lock(_shareMutex);
-        _proxyResolver = std::make_unique<DefaultProxyResolver>();
-    }
-
-    // Create shared connection cache for HTTP/2 multiplexing
-    _connectionShare = curl_share_init();
-    if (_connectionShare) {
-        curl_share_setopt(_connectionShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
-        curl_share_setopt(_connectionShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-        curl_share_setopt(_connectionShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-        curl_share_setopt(_connectionShare, CURLSHOPT_LOCKFUNC, curlShareLock);
-        curl_share_setopt(_connectionShare, CURLSHOPT_UNLOCKFUNC, curlShareUnlock);
-        curl_share_setopt(_connectionShare, CURLSHOPT_USERDATA, &_curlShareLocks);
-    }
 }
 
 HttpClient::~HttpClient() {
     closeIdle();
-    if (_connectionShare) {
-        curl_share_cleanup(_connectionShare);
-        _connectionShare = nullptr;
-    }
 }
 
 void HttpClient::setUseSystemProxy(bool enabled) {
-    // Best-effort: only DefaultProxyResolver supports this policy toggle (thread-safe access)
-    std::lock_guard<std::mutex> lock(_shareMutex);
-    if (auto* def = dynamic_cast<DefaultProxyResolver*>(_proxyResolver.get())) {
-        def->setUseSystemProxy(enabled);
-    }
+    _proxyResolver->setUseSystemProxy(enabled);
 }
 
 void HttpClient::closeIdle() {
-    std::lock_guard<std::mutex> lock(_shareMutex);
-    // libcurl doesn't provide explicit API to close idle connections
-    // Recreating the share effectively closes all cached connections
-    if (_connectionShare) {
-        curl_share_cleanup(_connectionShare);
-        _connectionShare = curl_share_init();
-        if (_connectionShare) {
-            curl_share_setopt(_connectionShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT);
-            curl_share_setopt(_connectionShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
-            curl_share_setopt(_connectionShare, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION);
-            curl_share_setopt(_connectionShare, CURLSHOPT_LOCKFUNC, curlShareLock);
-            curl_share_setopt(_connectionShare, CURLSHOPT_UNLOCKFUNC, curlShareUnlock);
-            curl_share_setopt(_connectionShare, CURLSHOPT_USERDATA, &_curlShareLocks);
+    std::array<CurlHandle, MAX_IDLE_HANDLES> idleHandles;
+    {
+        std::lock_guard lock(_poolMutex);
+        idleHandles.swap(_idleHandles);
+    }
+}
+
+HttpClient::CurlHandle HttpClient::acquireCurlHandle() {
+    {
+        std::lock_guard lock(_poolMutex);
+        for (auto& idleHandle : _idleHandles) {
+            if (idleHandle) {
+                return std::move(idleHandle);
+            }
+        }
+    }
+
+    return CurlHandle(curl_easy_init());
+}
+
+void HttpClient::releaseCurlHandle(CurlHandle curl) {
+    curl_easy_reset(curl.get());
+
+    std::lock_guard lock(_poolMutex);
+    for (auto& idleHandle : _idleHandles) {
+        if (!idleHandle) {
+            idleHandle = std::move(curl);
+            return;
         }
     }
 }
@@ -144,8 +143,7 @@ size_t HttpClient::headerCallback(char* data, size_t size, size_t nmemb, void* u
     return totalSize;
 }
 
-static void applyProxyIfAny(CURL* curl, ProxyResolver* resolver, const HttpRequest& req, const RequestOptions& opts) {
-    if (!resolver) return;
+static void applyProxyIfAny(CURL* curl, ProxyResolver& resolver, const HttpRequest& req, const RequestOptions& opts) {
     if (opts.proxyPolicy == ProxyPolicy::DirectOnly) {
         curl_easy_setopt(curl, CURLOPT_PROXY, "");
         return;
@@ -166,7 +164,7 @@ static void applyProxyIfAny(CURL* curl, ProxyResolver* resolver, const HttpReque
         }
         host = host.substr(0, pos);
     }
-    ProxyResult pr = resolver->resolve(req.scheme, host, port);
+    ProxyResult pr = resolver.resolve(req.scheme, host, port);
     if (pr.type == ProxyResult::Type::Direct) return;
     curl_easy_setopt(curl, CURLOPT_PROXY, pr.url.c_str());
     switch (pr.type) {
@@ -192,13 +190,7 @@ void HttpClient::configureCurlHandle(CURL* curl, const HttpRequest& req, const R
     std::string url = req.scheme + "://" + req.host + path;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 
-    // Proxy auto-detection and configuration (thread-safe access)
-    ProxyResolver* resolver = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(_shareMutex);
-        resolver = _proxyResolver.get();
-    }
-    applyProxyIfAny(curl, resolver, req, opts);
+    applyProxyIfAny(curl, *_proxyResolver, req, opts);
 
     // HTTP method
     switch (req.method) {
@@ -332,14 +324,6 @@ void HttpClient::configureCurlHandle(CURL* curl, const HttpRequest& req, const R
     // Avoid signals in multi-threaded apps
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
-    // Connection sharing for multiplexing
-    {
-        std::lock_guard<std::mutex> lock(_shareMutex);
-        if (_connectionShare) {
-            curl_easy_setopt(curl, CURLOPT_SHARE, _connectionShare);
-        }
-    }
-
     // Enforce response cap via our write callback
     respData.cap = opts.maxResponseBytes;
 
@@ -379,31 +363,40 @@ HttpResponse HttpClient::execute(const HttpRequest& req, const RequestOptions& o
     bool hasTotalDeadline = opts.totalDeadline.count() > 0;
 
     for (int attempt = 0; attempt < attempts; ++attempt) {
-        CURL* curl = curl_easy_init();
-        if (!curl) {
-            return HttpResponse{0, "Failed to initialize curl", {}, {}, {}};
-        }
-
         ResponseData respData;
-        struct curl_slist* headers = nullptr;
+        struct UploadSource {
+            std::function<size_t(char*, size_t)> read;
+        } uploadSrc;
+        CurlHeaders headers(nullptr, curl_slist_free_all);
 
         // Build headers list
         for (const auto& [name, value] : req.headers) {
             std::string header = name + ": " + value;
-            headers = curl_slist_append(headers, header.c_str());
+            if (!appendCurlHeader(headers, header.c_str())) {
+                return HttpResponse{0, HEADER_ALLOCATION_FAILURE, {}, {}, {}};
+            }
         }
+
         // Additional headers (allow duplicates, order preserved)
         for (const auto& kv : opts.extraHeaders) {
             std::string header = kv.first + ": " + kv.second;
-            headers = curl_slist_append(headers, header.c_str());
+            if (!appendCurlHeader(headers, header.c_str())) {
+                return HttpResponse{0, HEADER_ALLOCATION_FAILURE, {}, {}, {}};
+            }
         }
 
         // Optionally disable Expect: 100-continue per request
-        if (!opts.expect100Continue) {
-            headers = curl_slist_append(headers, "Expect:");
+        if (!opts.expect100Continue && !appendCurlHeader(headers, "Expect:")) {
+            return HttpResponse{0, HEADER_ALLOCATION_FAILURE, {}, {}, {}};
         }
 
-        configureCurlHandle(curl, req, opts, respData, headers);
+        auto handle = acquireCurlHandle();
+        if (!handle) {
+            return HttpResponse{0, "Failed to initialize curl", {}, {}, {}};
+        }
+
+        CURL* curl = handle.get();
+        configureCurlHandle(curl, req, opts, respData, headers.get());
 
         // Adjust per-attempt timeout to respect overall totalDeadline
         if (hasTotalDeadline) {
@@ -412,8 +405,7 @@ HttpResponse HttpClient::execute(const HttpRequest& req, const RequestOptions& o
             long remainingMs = (long)opts.totalDeadline.count() - (long)elapsedMs;
             if (remainingMs <= 0) {
                 // No time left; return last response or timeout immediately
-                if (headers) curl_slist_free_all(headers);
-                curl_easy_cleanup(curl);
+                releaseCurlHandle(std::move(handle));
                 finalResp.statusCode = 0;
                 finalResp.statusMessage = "cURL error: timeout";
                 break;
@@ -426,10 +418,6 @@ HttpResponse HttpClient::execute(const HttpRequest& req, const RequestOptions& o
         }
 
         // Streaming upload support for aggregated execute(): provide read callback when requested
-        struct UploadSource
-        {
-            std::function<size_t(char*, size_t)> read;
-        } uploadSrc;
         bool useStreamingUpload = static_cast<bool>(opts.uploadRead);
         if (useStreamingUpload && (req.method == HttpMethod::PUT || req.method == HttpMethod::POST)) {
             uploadSrc.read = opts.uploadRead;  // copy function
@@ -460,8 +448,11 @@ HttpResponse HttpClient::execute(const HttpRequest& req, const RequestOptions& o
                 // Unknown length not yet supported in our raw-socket test server; prefer known length
                 // Force HTTP/1.1 and attempt chunked transfer if user insists (not default)
                 curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
-                headers = curl_slist_append(headers, "Transfer-Encoding: chunked");
-                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+                if (!appendCurlHeader(headers, "Transfer-Encoding: chunked")) {
+                    return HttpResponse{0, HEADER_ALLOCATION_FAILURE, {}, {}, {}};
+                }
+
+                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get());
                 curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)-1);
             }
         }
@@ -509,11 +500,7 @@ HttpResponse HttpClient::execute(const HttpRequest& req, const RequestOptions& o
                     redirects, httpVer);
         }
 
-        // Cleanup per attempt
-        if (headers) {
-            curl_slist_free_all(headers);
-        }
-        curl_easy_cleanup(curl);
+        releaseCurlHandle(std::move(handle));
 
         // Decide on retry
         bool shouldRetry = false;
@@ -688,18 +675,12 @@ static int xferInfoCallback(void* clientp, curl_off_t /*dltotal*/, curl_off_t /*
 }
 
 void HttpClient::configureStreamCurlHandle(CURL* curl, const HttpRequest& req, const StreamOptions& opts,
-                                           StreamState& state, struct curl_slist* headers) {
+                                           StreamState& state, struct curl_slist* headers, ProxyResolver& resolver) {
     // Build URL
     std::string path = req.path.empty() ? "/" : (req.path[0] == '/' ? req.path : std::string("/") + req.path);
     std::string url = req.scheme + "://" + req.host + path;
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
 
-    // Proxy auto-detection for streaming requests as well (defaults to Auto, thread-safe access)
-    ProxyResolver* resolver = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(_shareMutex);
-        resolver = _proxyResolver.get();
-    }
     RequestOptions proxyOpts;  // default (Auto), no explicit proxy
     applyProxyIfAny(curl, resolver, req, proxyOpts);
 
@@ -746,16 +727,6 @@ void HttpClient::configureStreamCurlHandle(CURL* curl, const HttpRequest& req, c
     // Thread safety
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
-    // Connection sharing intentionally disabled for streaming to avoid cross-thread
-    // share lock/unlock interactions that trigger MSVC debug mutex diagnostics.
-    // Aggregated requests still use the shared connection cache.
-    //{
-    //    std::lock_guard<std::mutex> lock(_shareMutex);
-    //    if (_connectionShare) {
-    //        curl_easy_setopt(curl, CURLOPT_SHARE, _connectionShare);
-    //    }
-    //}
-
     // Proxy support
     curl_easy_setopt(curl, CURLOPT_PROXYAUTH, CURLAUTH_ANY);
 
@@ -782,30 +753,36 @@ StreamHandle HttpClient::executeStream(const HttpRequest& req, const StreamOptio
     state->maxBodyBytes = opts.maxBodyBytes;
 
     // Build headers
-    struct curl_slist* headersList = nullptr;
+    CurlHeaders headers(nullptr, curl_slist_free_all);
     for (const auto& [name, value] : req.headers) {
         std::string header = name + ": " + value;
-        headersList = curl_slist_append(headersList, header.c_str());
+        if (!appendCurlHeader(headers, header.c_str())) {
+            state->failed = true;
+            state->done = true;
+            state->failureReason = HEADER_ALLOCATION_FAILURE;
+            return StreamHandle(state);
+        }
     }
 
     // Launch background thread to run curl_easy_perform
-    std::thread([this, req, opts, state, headersList]() mutable {
-        CURL* curl = curl_easy_init();
-        if (!curl) {
+    std::thread([resolver = _proxyResolver, req, opts, state, headers = std::move(headers)] {
+        CurlHandle handle(curl_easy_init());
+        if (!handle) {
             std::lock_guard<std::mutex> lock(state->mutex);
             state->failed = true;
+            state->done = true;
             state->failureReason = "Failed to initialize curl";
             state->cv.notify_all();
-            if (headersList) curl_slist_free_all(headersList);
             return;
         }
 
+        CURL* curl = handle.get();
         {
             std::lock_guard<std::mutex> lk(state->mutex);
             state->easy = curl;
         }
 
-        configureStreamCurlHandle(curl, req, opts, *state, headersList);
+        configureStreamCurlHandle(curl, req, opts, *state, headers.get(), *resolver);
 
         // Perform request (blocks until complete or error)
         CURLcode res = curl_easy_perform(curl);
@@ -827,20 +804,10 @@ StreamHandle HttpClient::executeStream(const HttpRequest& req, const StreamOptio
                 state->headersReady = true;
             }
 
+            state->easy = nullptr;
             state->done = true;
             state->cv.notify_all();
         }
-
-        // Cleanup
-        {
-            std::lock_guard<std::mutex> lk(state->mutex);
-            // Invalidate easy handle for other threads before cleanup to avoid races
-            state->easy = nullptr;
-        }
-        if (headersList) {
-            curl_slist_free_all(headersList);
-        }
-        curl_easy_cleanup(curl);
     }).detach();
 
     return StreamHandle(state);

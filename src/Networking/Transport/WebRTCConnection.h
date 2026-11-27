@@ -83,6 +83,7 @@ public:
     Result<void> send(const std::vector<uint8_t>& data) override;
     Result<void> sendUnreliable(const std::vector<uint8_t>& data) override;
     Result<void> trySend(const std::vector<uint8_t>& data) override;
+    [[nodiscard]] Result<std::array<uint8_t, 32>> contractChannelBinding(bool localIsPresenter) const override;
 
     // Multi-channel support
     bool supportsMultipleChannels() const override {
@@ -235,6 +236,8 @@ private:
     std::atomic<rtcSignalingState> _signalingState{RTC_SIGNALING_STABLE};
     std::atomic<bool> _haveRemoteDescription{false};
     std::vector<std::pair<std::string, std::string>> _pendingRemoteCandidates;  // {candidate, mid} (requires mutex)
+    std::optional<std::array<uint8_t, 32>> _contractRemoteFingerprint;
+    bool _contractRemoteFingerprintUnusable = false;
 
     mutable std::mutex _mutex;
     ConnectionStats _stats;  // Atomic counters (no mutex needed for updates)

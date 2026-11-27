@@ -552,8 +552,7 @@ void SharedMemoryConnection::receiveLoop() {
         }
 
         if (readFromRingBuffer(message, _waitTimeoutMs)) {
-            onMessageReceived(message);
-            message.clear();
+            onMessageReceived(std::move(message));
         }
     }
 

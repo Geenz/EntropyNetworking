@@ -47,7 +47,8 @@ Result<ComponentTypeHash> ComponentSchemaRegistry::registerSchema(const Componen
         const auto& existing = it->second;
 
         if (existing.structuralHash == schema.structuralHash && existing.appId == schema.appId &&
-            existing.componentName == schema.componentName && existing.schemaVersion == schema.schemaVersion) {
+            existing.componentName == schema.componentName && existing.schemaVersion == schema.schemaVersion &&
+            existing.canReadFrom(schema).success()) {
             // Identical schema - idempotent registration
             ENTROPY_LOG_DEBUG_CAT("ComponentSchemaRegistry",
                                   std::format("Schema {}.{} v{} already registered (idempotent)", schema.appId,

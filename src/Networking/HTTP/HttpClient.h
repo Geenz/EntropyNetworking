@@ -155,13 +155,13 @@ struct StreamOptions
  * @brief Production-grade HTTP client using libcurl
  *
  * Provides HTTP/1.1 and HTTP/2 support with automatic protocol negotiation (ALPN).
- * Thread-safe connection pooling and multiplexing handled by libcurl.
+ * Concurrent synchronous requests reuse connections through a bounded idle handle pool.
  *
  * Features:
  * - HTTP/1.1 and HTTP/2 with automatic fallback
  * - TLS with OpenSSL/SChannel
  * - DNS hostname resolution
- * - Connection pooling and multiplexing
+ * - Connection reuse between synchronous requests
  * - Proxy support (env vars: HTTP_PROXY, HTTPS_PROXY, NO_PROXY)
  * - Timeouts and safety limits
  * - Streaming downloads with backpressure
@@ -188,7 +188,7 @@ public:
      */
     ~HttpClient();
 
-    // Non-copyable, non-movable (due to std::mutex member)
+    // Non-copyable, non-movable
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
     HttpClient(HttpClient&&) = delete;
@@ -221,17 +221,25 @@ public:
     /**
      * @brief Close all idle connections
      *
-     * Useful for cleanup or forcing connection refresh.
+     * Active transfers keep their handles and may return them to the pool when complete.
      */
     void closeIdle();
 
 private:
-    CURLSH* _connectionShare;                                     // Shared connection pool for HTTP/2 multiplexing
-    std::mutex _shareMutex;                                       // Protects connection share access
-    std::array<std::mutex, CURL_LOCK_DATA_LAST> _curlShareLocks;  // libcurl share locks (per data slot)
+    struct CurlHandleDeleter {
+        void operator()(CURL* curl) const noexcept;
+    };
+
+    using CurlHandle = std::unique_ptr<CURL, CurlHandleDeleter>;
+    static constexpr size_t MAX_IDLE_HANDLES = 4;
+    std::mutex _poolMutex;
+    std::array<CurlHandle, MAX_IDLE_HANDLES> _idleHandles;
 
     // Proxy auto-detection resolver (env + system)
-    std::unique_ptr<ProxyResolver> _proxyResolver;
+    std::shared_ptr<DefaultProxyResolver> _proxyResolver;
+
+    [[nodiscard]] CurlHandle acquireCurlHandle();
+    void releaseCurlHandle(CurlHandle curl);
 
     static void initGlobalCurl();
     static size_t writeCallback(char* data, size_t size, size_t nmemb, void* userdata);
@@ -255,8 +263,8 @@ private:
     void configureCurlHandle(CURL* curl, const HttpRequest& req, const RequestOptions& opts, ResponseData& respData,
                              struct curl_slist* headers);
 
-    void configureStreamCurlHandle(CURL* curl, const HttpRequest& req, const StreamOptions& opts, StreamState& state,
-                                   struct curl_slist* headers);
+    static void configureStreamCurlHandle(CURL* curl, const HttpRequest& req, const StreamOptions& opts,
+                                          StreamState& state, struct curl_slist* headers, ProxyResolver& resolver);
 };
 
 }  // namespace EntropyEngine::Networking::HTTP

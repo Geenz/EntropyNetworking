@@ -84,7 +84,8 @@ public:
      * @brief Register a component schema
      *
      * Schemas are private by default unless isPublic=true.
-     * Re-registering the same schema (same typeHash) is idempotent.
+     * Re-registering the same schema is idempotent; another schema under the same typeHash,
+     * a layout canReadFrom rejects included, fails with SchemaAlreadyExists.
      *
      * @param schema Component schema to register
      * @return Result with ComponentTypeHash on success

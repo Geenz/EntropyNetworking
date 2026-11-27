@@ -41,7 +41,7 @@ namespace Networking
  *
  * @code
  * capnp::MallocMessageBuilder builder;
- * auto msg = builder.initRoot<entropy::Message>();
+ * auto msg = Protocol::PlatformMessage::init(builder);
  * // ... populate message ...
  *
  * auto result = serialize(builder);

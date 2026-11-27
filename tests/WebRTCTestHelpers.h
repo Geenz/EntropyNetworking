@@ -184,7 +184,6 @@ inline WebRTCConfig localHermeticRtcConfig(bool polite = false) {
     cfg.enableIceTcp = true;        // Robust on CI/Windows
     cfg.portRangeBegin = 40000;     // Predictable narrow range
     cfg.portRangeEnd = 40100;
-    cfg.maxMessageSize = 256 * 1024;  // Match default
     cfg.polite = polite;              // Perfect negotiation role
     return cfg;
 }

@@ -10,13 +10,16 @@ The Protocol Layer defines the format of data transmitted between Entropy applic
 
 ## Wire Format: Cap'n Proto
 
-EntropyNetworking uses [Cap'n Proto](https://capnproto.org/) for its wire format. Cap'n Proto is a "zero-copy" serialization system, meaning that the in-memory representation of data is identical to the wire format. This eliminates encode/decode steps, significantly reducing CPU usage and latency.
+EntropyNetworking uses Cap’n Proto for its wire format. A generated reader can access fields directly in an aligned receive buffer. The reader and any views into the payload are valid for the lifetime of the owning frame. Retained state or an audience-specific projection can require a copy.
 
-*   **Schema Definition**: Defined in `src/Networking/Protocol/entropy.capnp`.
-*   **Message Types**:
-    *   **Control**: Handshake, Heartbeat, CreateNode.
-    *   **Replication**: EntityCreated, PropertyUpdate, ComponentAdded.
-    *   **Asset**: AssetAdvertise, AssetFetch, AssetResolve.
+The built-in operation declarations live in `src/Networking/Protocol/Definition/`. At build time the platform wire generator reads their reflection metadata and produces the Cap’n Proto types and stable operation IDs used by Canvas, Portal, and the SDK. `PlatformMessage` checks the frame marker, version, and operation ID before exposing the typed body.
+
+Paired Canvases use a separate generated session envelope for admission, direct state snapshots, and subscription traffic. The session codec checks the envelope before passing a borrowed payload to the admitted app contract. A subscription renewal requests the current authorized baseline, allowing a receiver to recover a missed update.
+| Family | Examples |
+| --- | --- |
+| Connection | Handshake, Heartbeat |
+| Scene | EntityCreated, PropertyUpdateBatch, ComponentAdded |
+| Assets | AssetAdvertiseRequest, AssetFetchRequest, AssetResolveRequest |
 
 ## Channels
 

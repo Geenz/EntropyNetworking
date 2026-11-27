@@ -13,6 +13,7 @@
 #include <TargetConditionals.h>
 
 #include <chrono>
+#include <mutex>
 #include <sstream>
 
 #if defined(__APPLE__)
@@ -307,6 +308,17 @@ ConnectionStats XPCConnection::getStats() const {
     return stats;
 }
 
+std::optional<PeerProcess> XPCConnection::getPeerProcess() const {
+    // macOS XPC: xpc_connection_get_audit_token on the accepted connection, beside xpc_connection_get_pid in
+    // XPCServer.cpp; then proc_pidpath.
+    static std::once_flag warnOnce;
+    std::call_once(warnOnce, [] {
+        ENTROPY_LOG_WARNING(
+            "XPCConnection: peer process lookup is not implemented on macOS XPC; system app claims fail closed");
+    });
+    return std::nullopt;
+}
+
 void XPCConnection::setupEventHandler() {
     if (!_connection) return;
 
@@ -371,7 +383,7 @@ void XPCConnection::handleMessage(xpc_object_t message) {
     }
 
     // Notify callback
-    onMessageReceived(payload);
+    onMessageReceived(std::move(payload));
 }
 
 void XPCConnection::handleError(xpc_object_t error) {

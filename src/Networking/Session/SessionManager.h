@@ -22,6 +22,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 #include "../Core/ErrorCodes.h"
@@ -43,8 +44,9 @@ namespace EntropyEngine::Networking
  * Handle lifecycle:
  * 1. Create session via createSession(connectionHandle)
  * 2. Returns SessionHandle stamped with (manager + index + generation)
- * 3. Use handle for protocol operations
- * 4. Handle becomes invalid after release
+ * 3. Install callbacks, then startSession(handle); received messages wait until then
+ * 4. Use handle for protocol operations
+ * 5. Handle becomes invalid after release
  *
  * Session structure:
  * - Each session wraps a ConnectionHandle
@@ -62,10 +64,12 @@ namespace EntropyEngine::Networking
  * conn.connect().wait();
  *
  * auto sess = sessMgr.createSession(conn);
- * sess.sendEntityCreated(entityId, appId, typeName, parentId);
  *
- * // Set up callbacks
+ * // Set up callbacks, then start processing received messages
  * sessMgr.setEntityCreatedCallback(sess, [](auto...) { ... });
+ * sessMgr.startSession(sess);
+ *
+ * sess.sendEntityCreated(entityId, appId, typeName, parentId);
  * @endcode
  */
 class SessionManager : public Core::EntropyObject
@@ -77,13 +81,21 @@ public:
     // Message type callbacks
     using ComponentGroupData = NetworkSession::ComponentGroupData;
     using EntityCreatedCallback = NetworkSession::EntityCreatedCallback;
-    using EntityDestroyedCallback = std::function<void(uint64_t entityId)>;
+    using EntityDestroyedCallback = std::function<void(uint64_t entityId, uint64_t actionNumber)>;
     using ComponentAddedCallback = NetworkSession::ComponentAddedCallback;
     using ComponentRemovedCallback = NetworkSession::ComponentRemovedCallback;
+    using ComponentAddedRequestCallback = NetworkSession::ComponentAddedRequestCallback;
+    using ComponentAddedStateCallback = NetworkSession::ComponentAddedStateCallback;
+    using ComponentRemovedRequestCallback = NetworkSession::ComponentRemovedRequestCallback;
+    using ComponentRemovedStateCallback = NetworkSession::ComponentRemovedStateCallback;
     using CreateNodeResponseCallback = NetworkSession::CreateNodeResponseCallback;
     using PropertyUpdateCallback = std::function<void(const std::vector<uint8_t>& data)>;
+    using PropertyUpdateReaderCallback = NetworkSession::PropertyUpdateReaderCallback;
     using SceneSnapshotCallback = std::function<void(const std::vector<uint8_t>& data)>;
-    using HandshakeCallback = std::function<void(const std::string& clientType, const std::string& clientId)>;
+    using HandshakeCallback = std::function<void(const std::string& clientType, const std::string& clientId,
+                                                 const std::vector<uint8_t>& launchId,
+                                                 const std::vector<uint8_t>& instanceToken,
+                                                 const std::string& manifest)>;
     using ErrorCallback = std::function<void(NetworkError error, const std::string& message)>;
     using HeartbeatCallback = std::function<void(uint64_t timestamp)>;
 
@@ -192,9 +204,22 @@ public:
      * @param connection Connection handle to wrap
      * @param externalRegistry Optional external PropertyRegistry to share across sessions.
      *                        If nullptr, each session creates its own internal registry.
+     * @param coreDescriptorDigest Exact built-in descriptor digest for handshake negotiation, if supported.
      * @return SessionHandle for operations, or invalid if full or connection invalid
      */
-    SessionHandle createSession(ConnectionHandle connection, PropertyRegistry* externalRegistry = nullptr);
+    SessionHandle createSession(ConnectionHandle connection, PropertyRegistry* externalRegistry = nullptr,
+                                std::string coreDescriptorDigest = {});
+
+    /**
+     * @brief Starts processing the session's received messages
+     *
+     * A created session queues what it receives and handles none of it until this call, so the owner
+     * installs every callback first and no message is handled without its callback.
+     *
+     * @param handle Session handle from createSession
+     * @return Result indicating success or failure
+     */
+    Result<void> startSession(const SessionHandle& handle);
 
     /**
      * @brief Destroys a session and returns its slot to the free list
@@ -242,6 +267,10 @@ public:
      * @return Result indicating success or failure
      */
     Result<void> setComponentRemovedCallback(const SessionHandle& handle, ComponentRemovedCallback callback);
+    Result<void> setComponentAddedRequestCallback(const SessionHandle& handle, ComponentAddedRequestCallback callback);
+    Result<void> setComponentAddedStateCallback(const SessionHandle& handle, ComponentAddedStateCallback callback);
+    Result<void> setComponentRemovedRequestCallback(const SessionHandle& handle, ComponentRemovedRequestCallback callback);
+    Result<void> setComponentRemovedStateCallback(const SessionHandle& handle, ComponentRemovedStateCallback callback);
 
     /**
      * @brief Sets callback for CreateNodeResponse messages
@@ -259,6 +288,9 @@ public:
      */
     Result<void> setPropertyUpdateCallback(const SessionHandle& handle, PropertyUpdateCallback callback);
 
+    /// The batch view is read-only and valid until the callback returns.
+    Result<void> setPropertyUpdateReaderCallback(const SessionHandle& handle, PropertyUpdateReaderCallback callback);
+
     /**
      * @brief Sets callback for SceneSnapshot messages
      * @param handle Session handle
@@ -274,6 +306,29 @@ public:
      * @return Result indicating success or failure
      */
     Result<void> setHandshakeCallback(const SessionHandle& handle, HandshakeCallback callback);
+    Result<void> setHandshakeExchangeHandler(const SessionHandle& handle, NetworkSession::HandshakeExchangeHandler handler,
+                                             std::shared_ptr<const SessionProtocolCodec> codec = {});
+    Result<void> setHandshakeAdmissionCallback(const SessionHandle& handle, NetworkSession::HandshakeAdmissionCallback callback);
+    Result<void> setPortalPairingRequired(const SessionHandle& handle, bool required, bool onlyPairedPortal = false);
+    [[nodiscard]] Result<void> setContractStateSnapshotCallback(const SessionHandle& handle,
+                                                               NetworkSession::ContractStateSnapshotCallback callback);
+    [[nodiscard]] Result<void> setContractStateStreamCallback(const SessionHandle& handle,
+                                                             NetworkSession::ContractStateStreamCallback callback);
+    [[nodiscard]] Result<void> setContractCommandCallback(const SessionHandle& handle,
+                                                         NetworkSession::ContractCommandCallback callback);
+    [[nodiscard]] Result<void> setContractAssetRequestCallback(const SessionHandle& handle, NetworkSession::ContractAssetRequestCallback callback);
+    [[nodiscard]] Result<void> setContractAssetResponseCallback(const SessionHandle& handle, NetworkSession::ContractAssetResponseCallback callback);
+    [[nodiscard]] Result<void> setPortalAssetRangeRequestCallback(const SessionHandle& handle,
+                                                                NetworkSession::PortalAssetRangeRequestCallback callback);
+    [[nodiscard]] Result<void> setPortalAssetRangeResponseCallback(const SessionHandle& handle,
+                                                                 NetworkSession::PortalAssetRangeResponseCallback callback);
+    [[nodiscard]] Result<void> setVisitRequestCallback(const SessionHandle& handle,
+                                                        NetworkSession::VisitRequestCallback callback);
+    [[nodiscard]] Result<void> setVisitSceneRequestCallback(const SessionHandle& handle, NetworkSession::VisitSceneRequestCallback callback);
+    [[nodiscard]] Result<void> setVisitSceneSnapshotCallback(const SessionHandle& handle, NetworkSession::VisitSceneSnapshotCallback callback);
+    [[nodiscard]] Result<void> setVisitScenePublicationCallback(const SessionHandle& handle, NetworkSession::VisitScenePublicationCallback callback);
+    [[nodiscard]] Result<void> setVisitResultCallback(const SessionHandle& handle,
+                                                       NetworkSession::VisitResultCallback callback);
 
     /**
      * @brief Sets callback for error conditions
@@ -294,6 +349,15 @@ public:
      * @return Result indicating success or failure
      */
     Result<void> setHeartbeatCallback(const SessionHandle& handle, HeartbeatCallback callback);
+
+    /**
+     * @brief Sets callback for HeartbeatResponse messages (the peer echoes this side's heartbeat timestamp)
+     * @param handle Session handle
+     * @param callback Callback function invoked with the echoed timestamp and the peer's time
+     * @return Result indicating success or failure
+     */
+    Result<void> setHeartbeatResponseCallback(const SessionHandle& handle,
+                                              NetworkSession::HeartbeatResponseCallback callback);
 
     /**
      * @brief Sets callback for connection disconnect/failure
@@ -363,6 +427,30 @@ public:
      * @return Result indicating success or failure
      */
     Result<void> setAssetUploadCallback(const SessionHandle& handle, AssetUploadCallback callback);
+
+    /**
+     * @brief Sets callback for AssetUploadBegin messages
+     */
+    Result<void> setAssetUploadBeginCallback(const SessionHandle& handle,
+                                             NetworkSession::AssetUploadBeginCallback callback);
+
+    /**
+     * @brief Sets callback for AssetUploadChunk messages
+     */
+    Result<void> setAssetUploadChunkCallback(const SessionHandle& handle,
+                                             NetworkSession::AssetUploadChunkCallback callback);
+
+    /**
+     * @brief Sets callback for AssetUploadComplete messages
+     */
+    Result<void> setAssetUploadCompleteCallback(const SessionHandle& handle,
+                                                NetworkSession::AssetUploadCompleteCallback callback);
+
+    /**
+     * @brief Sets callback for AssetUploadCancel messages
+     */
+    Result<void> setAssetUploadCancelCallback(const SessionHandle& handle,
+                                              NetworkSession::AssetUploadCancelCallback callback);
 
     /**
      * @brief Sets callback for AssetFetch messages
@@ -492,6 +580,96 @@ public:
      * @return Result indicating success or failure
      */
     Result<void> setDestroySceneResponseCallback(const SessionHandle& handle, DestroySceneResponseCallback callback);
+
+    /**
+     * @brief Sets callback for ListAppsRequest messages
+     */
+    Result<void> setListAppsCallback(const SessionHandle& handle, NetworkSession::ListAppsCallback callback);
+
+    /**
+     * @brief Sets callback for ListAppsResponse messages
+     */
+    Result<void> setListAppsResponseCallback(const SessionHandle& handle,
+                                             NetworkSession::ListAppsResponseCallback callback);
+
+    /**
+     * @brief Sets callback for ListClientsRequest messages
+     */
+    Result<void> setListClientsCallback(const SessionHandle& handle, NetworkSession::ListClientsCallback callback);
+
+    /**
+     * @brief Sets callback for ListClientsResponse messages
+     */
+    Result<void> setListClientsResponseCallback(const SessionHandle& handle,
+                                                NetworkSession::ListClientsResponseCallback callback);
+
+    /**
+     * @brief Sets callback for DisconnectSessionRequest messages
+     */
+    Result<void> setDisconnectSessionCallback(const SessionHandle& handle,
+                                              NetworkSession::DisconnectSessionCallback callback);
+
+    /**
+     * @brief Sets callback for DisconnectSessionResponse messages
+     */
+    Result<void> setDisconnectSessionResponseCallback(const SessionHandle& handle,
+                                                      NetworkSession::DisconnectSessionResponseCallback callback);
+
+    /**
+     * @brief Sets callback for SessionConnected messages
+     */
+    Result<void> setSessionConnectedCallback(const SessionHandle& handle,
+                                             NetworkSession::SessionConnectedCallback callback);
+
+    /**
+     * @brief Sets callback for SessionDisconnected messages
+     */
+    Result<void> setSessionDisconnectedCallback(const SessionHandle& handle,
+                                                NetworkSession::SessionDisconnectedCallback callback);
+
+    /**
+     * @brief Sets callback for ListScenesRequest messages
+     */
+    Result<void> setListScenesCallback(const SessionHandle& handle, NetworkSession::ListScenesCallback callback);
+
+    /**
+     * @brief Sets callback for ListScenesResponse messages
+     */
+    Result<void> setListScenesResponseCallback(const SessionHandle& handle,
+                                               NetworkSession::ListScenesResponseCallback callback);
+
+    /**
+     * @brief Sets callback for SubscribeLogsRequest messages
+     */
+    Result<void> setSubscribeLogsCallback(const SessionHandle& handle, NetworkSession::SubscribeLogsCallback callback);
+
+    /**
+     * @brief Sets callback for SubscribeLogsResponse messages
+     */
+    Result<void> setSubscribeLogsResponseCallback(const SessionHandle& handle,
+                                                  NetworkSession::SubscribeLogsResponseCallback callback);
+
+    /**
+     * @brief Sets callback for LogEntries messages
+     */
+    Result<void> setLogEntriesCallback(const SessionHandle& handle, NetworkSession::LogEntriesCallback callback);
+
+    /**
+     * @brief Sets callback for CloseRequested messages
+     */
+    Result<void> setCloseRequestedCallback(const SessionHandle& handle,
+                                           NetworkSession::CloseRequestedCallback callback);
+
+    /**
+     * @brief Sets callback for KillSessionRequest messages
+     */
+    Result<void> setKillSessionCallback(const SessionHandle& handle, NetworkSession::KillSessionCallback callback);
+
+    /**
+     * @brief Sets callback for KillSessionResponse messages
+     */
+    Result<void> setKillSessionResponseCallback(const SessionHandle& handle,
+                                                NetworkSession::KillSessionResponseCallback callback);
 
     /**
      * @brief Sets callback for SetSceneEnabledRequest messages
@@ -661,6 +839,20 @@ public:
                                               NetworkSession::PermissionRevokedCallback callback);
     Result<void> setPermissionRequestCancelledCallback(const SessionHandle& handle,
                                                        NetworkSession::PermissionRequestCancelledCallback callback);
+    Result<void> setSceneEditPermissionResponseCallback(const SessionHandle& handle,
+                                                        NetworkSession::SceneEditPermissionResponseCallback callback);
+
+    // =========================================================================
+    // Collaborative Edit Action Callback Setters
+    // =========================================================================
+
+    Result<void> setActionOutcomeCallback(const SessionHandle& handle, NetworkSession::ActionOutcomeCallback callback);
+    Result<void> setActionStatusRequestCallback(const SessionHandle& handle,
+                                                NetworkSession::ActionStatusRequestCallback callback);
+    Result<void> setVoteRequestCallback(const SessionHandle& handle, NetworkSession::VoteRequestCallback callback);
+    Result<void> setVoteAnswerCallback(const SessionHandle& handle, NetworkSession::VoteAnswerCallback callback);
+    Result<void> setPropertyRevisionSnapshotCallback(const SessionHandle& handle,
+                                                     NetworkSession::PropertyRevisionSnapshotCallback callback);
 
     // Spatial anchoring callbacks
     void setRegisterLandmarkRequestCallback(const SessionHandle& handle,
@@ -774,40 +966,46 @@ public:
     Result<void> sendEntityCreated(const SessionHandle& handle, uint64_t entityId, const std::string& appId,
                                    const std::string& typeName, uint64_t parentId,
                                    const std::vector<NetworkSession::ComponentGroupData>& components = {},
-                                   uint64_t targetSceneId = 0, const std::string& entityName = "");
+                                   uint64_t targetSceneId = 0, const std::string& entityName = "",
+                                   const std::string& entityUuid = "");
 
     /**
      * @brief Sends EntityDestroyed message (called by handle.sendEntityDestroyed())
      */
-    Result<void> sendEntityDestroyed(const SessionHandle& handle, uint64_t entityId);
+    Result<void> sendEntityDestroyed(const SessionHandle& handle, uint64_t entityId, uint64_t actionNumber);
 
     /**
      * @brief Sends ComponentAdded message (called by handle.sendComponentAdded())
      */
     Result<void> sendComponentAdded(const SessionHandle& handle, uint64_t entityId,
-                                    const NetworkSession::ComponentGroupData& component);
+                                     const NetworkSession::ComponentGroupData& component, uint64_t actionNumber = 0, uint64_t componentRevision = 0);
 
     /**
      * @brief Sends ComponentRemoved message (called by handle.sendComponentRemoved())
      */
-    Result<void> sendComponentRemoved(const SessionHandle& handle, uint64_t entityId, ComponentTypeHash typeHash);
+    Result<void> sendComponentRemoved(const SessionHandle& handle, uint64_t entityId, ComponentTypeHash typeHash,
+                                      uint64_t actionNumber = 0, uint64_t componentRevision = 0);
 
     /**
      * @brief Sends CreateNodeResponse message (called by handle.sendCreateNodeResponse())
      */
     Result<void> sendCreateNodeResponse(const SessionHandle& handle, uint32_t requestId, uint64_t nodeId, bool success,
-                                        const std::string& errorMessage);
+                                        const std::string& errorMessage, const std::string& entityUuid = "");
 
     /**
      * @brief Sends PropertyUpdate message (called by handle.sendPropertyUpdate())
      */
     Result<void> sendPropertyUpdate(const SessionHandle& handle, PropertyHash hash, PropertyType type,
-                                    const PropertyValue& value);
+                                    const PropertyValue& value, uint64_t revision, uint64_t actionNumber,
+                                    bool preview);
 
     /**
      * @brief Sends PropertyUpdateBatch message (called by handle.sendPropertyUpdateBatch())
      */
     Result<void> sendPropertyUpdateBatch(const SessionHandle& handle, const std::vector<uint8_t>& batchData);
+    [[nodiscard]] Result<void> sendPropertyUpdateBatch(const SessionHandle& handle,
+                                                      std::span<const NetworkSession::PropertyUpdateView> updates,
+                                                      const PropertyRegistry* presentationRegistry = nullptr);
 
     /**
      * @brief Sends SceneSnapshot message (called by handle.sendSceneSnapshot())
@@ -818,6 +1016,11 @@ public:
      * @brief Sends Heartbeat message (called by handle.sendHeartbeat())
      */
     Result<void> sendHeartbeat(const SessionHandle& handle);
+
+    /**
+     * @brief Sends Heartbeat message stamped with the caller's timestamp, so an echo can be matched exactly
+     */
+    Result<void> sendHeartbeat(const SessionHandle& handle, uint64_t timestamp);
 
     // Asset send methods
 
@@ -834,6 +1037,30 @@ public:
     Result<void> sendAssetUploadResponse(const SessionHandle& handle, bool success,
                                          const std::array<uint8_t, 32>& assetId, const std::string& uri,
                                          const std::string& errorMessage, uint64_t requestId = 0);
+
+    /**
+     * @brief Sends AssetUploadBeginResponse message
+     */
+    Result<void> sendAssetUploadBeginResponse(const SessionHandle& handle,
+                                              const NetworkSession::AssetUploadBeginResponseData& data);
+
+    /**
+     * @brief Sends AssetUploadChunkResponse message
+     */
+    Result<void> sendAssetUploadChunkResponse(const SessionHandle& handle,
+                                              const NetworkSession::AssetUploadChunkResponseData& data);
+
+    /**
+     * @brief Sends AssetUploadCompleteResponse message
+     */
+    Result<void> sendAssetUploadCompleteResponse(const SessionHandle& handle,
+                                                 const NetworkSession::AssetUploadCompleteResponseData& data);
+
+    /**
+     * @brief Sends AssetUploadCancelResponse message
+     */
+    Result<void> sendAssetUploadCancelResponse(const SessionHandle& handle, bool success,
+                                               const std::string& errorMessage);
 
     /**
      * @brief Sends AssetAdvertiseResponse message
@@ -867,7 +1094,28 @@ public:
      * @brief Initiates handshake (called by handle.performHandshake())
      */
     Result<void> performHandshake(const SessionHandle& handle, const std::string& clientType,
-                                  const std::string& clientId);
+                                  const std::string& clientId, const std::vector<uint8_t>& launchId,
+                                  const std::vector<uint8_t>& instanceToken = {}, const std::string& manifest = {},
+                                  const std::vector<uint8_t>& contractExchange = {});
+
+    [[nodiscard]] Result<void> sendContractStateSnapshot(const SessionHandle& handle,
+                                                        const NetworkSession::ContractStateSnapshot& snapshot);
+    [[nodiscard]] Result<void> sendContractStateStream(const SessionHandle& handle,
+                                                      const NetworkSession::ContractStateStreamFrame& frame);
+    [[nodiscard]] Result<void> sendContractCommand(const SessionHandle& handle,
+                                                  const NetworkSession::ContractCommandFrame& frame);
+    [[nodiscard]] Result<void> sendContractAssetRequest(const SessionHandle& handle, const NetworkSession::ContractAssetRequest& request);
+    [[nodiscard]] Result<void> sendContractAssetResponse(const SessionHandle& handle, const NetworkSession::ContractAssetResponse& response);
+    [[nodiscard]] Result<void> sendPortalAssetRangeRequest(const SessionHandle& handle,
+                                                         const NetworkSession::PortalAssetRangeRequest& request);
+    [[nodiscard]] Result<void> sendPortalAssetRangeResponse(const SessionHandle& handle,
+                                                          const NetworkSession::ContractAssetResponse& response);
+    [[nodiscard]] Result<void> sendVisitRequest(const SessionHandle& handle, uint64_t requestId, const std::string& venueId);
+    [[nodiscard]] Result<void> sendVisitSceneRequest(const SessionHandle& handle, const NetworkSession::VisitSceneRequest& request);
+    [[nodiscard]] Result<void> sendVisitSceneSnapshot(const SessionHandle& handle, const NetworkSession::VisitSceneSnapshot& snapshot);
+    [[nodiscard]] Result<void> sendVisitScenePublication(const SessionHandle& handle, const NetworkSession::VisitScenePublication& publication);
+    [[nodiscard]] Result<void> sendVisitResult(const SessionHandle& handle, uint64_t requestId, const std::string& venueId,
+                                              bool accepted, const std::string& detail);
 
     // Scene management send methods
 
@@ -891,6 +1139,95 @@ public:
      * @brief Sends DestroySceneResponse message
      */
     Result<void> sendDestroySceneResponse(const SessionHandle& handle, bool success, const std::string& errorMessage);
+
+    /**
+     * @brief Sends ListAppsRequest message
+     */
+    Result<void> sendListAppsRequest(const SessionHandle& handle);
+
+    /**
+     * @brief Sends ListAppsResponse message
+     */
+    Result<void> sendListAppsResponse(const SessionHandle& handle, bool success,
+                                      const std::vector<NetworkSession::SessionInfoData>& sessions,
+                                      const NetworkSession::CanvasStatsData& canvas, const std::string& errorMessage);
+
+    /**
+     * @brief Sends ListClientsRequest message
+     */
+    Result<void> sendListClientsRequest(const SessionHandle& handle);
+
+    /**
+     * @brief Sends ListClientsResponse message
+     */
+    Result<void> sendListClientsResponse(const SessionHandle& handle, bool success,
+                                         const std::vector<NetworkSession::SessionInfoData>& sessions,
+                                         const std::string& errorMessage);
+
+    /**
+     * @brief Sends DisconnectSessionRequest message
+     */
+    Result<void> sendDisconnectSessionRequest(const SessionHandle& handle, uint64_t targetSessionId);
+
+    /**
+     * @brief Sends DisconnectSessionResponse message
+     */
+    Result<void> sendDisconnectSessionResponse(const SessionHandle& handle, bool success,
+                                               const std::string& errorMessage);
+
+    /**
+     * @brief Sends SessionConnected message
+     */
+    Result<void> sendSessionConnected(const SessionHandle& handle, const NetworkSession::SessionInfoData& session,
+                                      bool isPortal);
+
+    /**
+     * @brief Sends SessionDisconnected message
+     */
+    Result<void> sendSessionDisconnected(const SessionHandle& handle, const NetworkSession::SessionInfoData& session,
+                                         bool isPortal);
+
+    /**
+     * @brief Sends ListScenesRequest message
+     */
+    Result<void> sendListScenesRequest(const SessionHandle& handle);
+
+    /**
+     * @brief Sends ListScenesResponse message
+     */
+    Result<void> sendListScenesResponse(const SessionHandle& handle, bool success,
+                                        const std::vector<NetworkSession::SceneInfoData>& scenes,
+                                        const std::string& errorMessage);
+
+    /**
+     * @brief Sends SubscribeLogsRequest message
+     */
+    Result<void> sendSubscribeLogsRequest(const SessionHandle& handle);
+
+    /**
+     * @brief Sends SubscribeLogsResponse message
+     */
+    Result<void> sendSubscribeLogsResponse(const SessionHandle& handle, bool success, const std::string& errorMessage);
+
+    /**
+     * @brief Sends LogEntries message
+     */
+    Result<void> sendLogEntries(const SessionHandle& handle, const std::vector<NetworkSession::LogEntryData>& entries);
+
+    /**
+     * @brief Sends CloseRequested message
+     */
+    Result<void> sendCloseRequested(const SessionHandle& handle, const std::string& reason);
+
+    /**
+     * @brief Sends KillSessionRequest message
+     */
+    Result<void> sendKillSessionRequest(const SessionHandle& handle, uint64_t targetSessionId);
+
+    /**
+     * @brief Sends KillSessionResponse message
+     */
+    Result<void> sendKillSessionResponse(const SessionHandle& handle, bool success, const std::string& errorMessage);
 
     /**
      * @brief Sends SetSceneEnabledRequest message
@@ -955,7 +1292,8 @@ public:
      * @brief Sends UpdateMaterialPropertiesBatchResponse message
      */
     Result<void> sendUpdateMaterialPropertiesBatchResponse(const SessionHandle& handle, bool success,
-                                                           uint64_t newVersion, const std::string& errorMessage);
+                                                           uint64_t newVersion, const std::string& errorMessage,
+                                                           uint64_t requestId = 0);
 
     /**
      * @brief Sends MaterialPropertyUpdate broadcast message
@@ -1070,9 +1408,21 @@ public:
 
     Result<void> sendPermissionRequestCancelled(const SessionHandle& handle, uint64_t requestId, PermissionKey key);
 
+    Result<void> sendSceneEditPermissionResponse(const SessionHandle& handle, uint64_t requestId,
+                                                 uint64_t respondingSessionId, bool granted, bool isNewGrant);
+
+    // Collaborative edit actions (reliable)
+    Result<void> sendActionOutcome(const SessionHandle& handle, const NetworkSession::ActionOutcomeData& outcome);
+    Result<void> sendActionStatusRequest(const SessionHandle& handle,
+                                         const NetworkSession::ActionStatusRequestData& request);
+    Result<void> sendVoteRequest(const SessionHandle& handle, const NetworkSession::VoteRequestData& request);
+    Result<void> sendVoteAnswer(const SessionHandle& handle, uint64_t voteId, bool possible);
+    Result<void> sendPropertyRevisionSnapshot(const SessionHandle& handle,
+                                              const std::vector<NetworkSession::PropertyRevisionData>& revisions);
+
     // Spatial anchoring
     Result<void> sendRegisterLandmarkRequest(const SessionHandle& handle, uint64_t requestId,
-                                             const std::vector<uint8_t>& definitionMsgData);
+                                             const EntropyShared::Spatial::TrackableDefinition& definition);
     Result<void> sendRegisterLandmarkResponse(const SessionHandle& handle, uint64_t requestId, bool success,
                                               uint64_t landmarkId, const std::string& errorMessage = "");
     Result<void> sendLandmarkObservation(const SessionHandle& handle, uint64_t landmarkId, uint64_t observerSessionId,

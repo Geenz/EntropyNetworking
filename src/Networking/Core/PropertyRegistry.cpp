@@ -42,6 +42,8 @@ Result<void> PropertyRegistry::registerProperty(PropertyMetadata metadata) {
             case PropertyType::QuatArray:
             case PropertyType::AssetId:
             case PropertyType::AssetIdArray:
+            case PropertyType::Mat3:
+            case PropertyType::Mat4:
                 return true;
             default:
                 return false;

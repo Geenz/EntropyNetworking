@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -110,6 +111,7 @@ public:
 
 private:
     void acceptLoop() {
+        size_t connectionId = 0;
         while (_running.load()) {
 #ifdef _WIN32
             SOCKET cs = ::accept(_listenSock, nullptr, nullptr);
@@ -123,7 +125,12 @@ private:
             int set = 1;
             setsockopt(cs, SOL_SOCKET, SO_NOSIGPIPE, &set, sizeof(set));
 #endif
-            handleClient(cs);
+            ++connectionId;
+            bool keepAlive = false;
+            do {
+                keepAlive = false;
+                handleClient(cs, connectionId, keepAlive);
+            } while (keepAlive && _running.load());
 #ifdef _WIN32
             closesocket(cs);
 #else
@@ -142,7 +149,7 @@ private:
 #else
         int
 #endif
-            cs) {
+            cs, size_t connectionId, bool& keepAlive) {
         std::string req;
         char buf[4096];
         // Read until header end or buffer limit
@@ -357,6 +364,25 @@ private:
             std::string ctype = "application/octet-stream";
             if (auto it = headers.find("content-type"); it != headers.end()) ctype = it->second;
             sendRaw(cs, 200, ctype, body);
+            return;
+        }
+
+        if (path == "/keep-alive") {
+#ifdef _WIN32
+            DWORD timeout = 5000;
+            setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+#else
+            timeval timeout{5, 0};
+            setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+            std::string observed = method + "|" + body + "|";
+            if (auto header = headers.find("x-custom-header"); header != headers.end()) {
+                observed += header->second;
+            }
+
+            sendRaw(cs, 200, "text/plain", observed,
+                    {{"Connection", "keep-alive"}, {"X-Connection-Id", std::to_string(connectionId)}});
+            keepAlive = true;
             return;
         }
 
@@ -793,7 +819,7 @@ private:
         if (headers.find("Content-Length") == headers.end()) {
             headers["Content-Length"] = std::to_string(body.size());
         }
-        headers["Connection"] = "close";  // Single request per connection
+        headers.try_emplace("Connection", "close");
         for (auto& kv : headers) {
             resp += kv.first + ": " + kv.second + "\r\n";
         }

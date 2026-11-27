@@ -10,7 +10,7 @@
 #pragma once
 
 #include "../Core/PropertyHash.h"
-#include "entropy.capnp.h"
+#include "PlatformMessage.h"
 
 namespace EntropyEngine::Networking::Wire
 {

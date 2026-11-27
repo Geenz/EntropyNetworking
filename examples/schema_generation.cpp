@@ -12,79 +12,26 @@
  * @brief Example demonstrating automatic ComponentSchema generation
  *
  * This example shows how to use EntropyNetworking's schema generation utilities
- * to automatically create ComponentSchema definitions from EntropyCore reflection.
+ * to automatically create ComponentSchema definitions from generated reflection tables.
  */
 
 #include <Logging/Logger.h>
 #include <Networking/Core/ComponentSchemaRegistry.h>
 #include <Networking/Core/SchemaGeneration.h>
-#include <TypeSystem/Reflection.h>
 
 #include <format>
 
+#include "SchemaGenerationExampleTypes.h"
+#include "generated/schema_generation_example.reflect.h"
+
 using namespace EntropyEngine::Networking;
-using namespace EntropyEngine::Core::TypeSystem;
 
-// ============================================================================
-// Example 1: Basic component with EntropyNetworking types
-// ============================================================================
-
-/**
- * @brief Transform component using built-in Vec3 and Quat types
- */
-struct Transform
-{
-    ENTROPY_REGISTER_TYPE(Transform);
-
-    ENTROPY_FIELD(Vec3, position) = { 0.0f, 0.0f, 0.0f };
-    ENTROPY_FIELD(Quat, rotation) = { 0.0f, 0.0f, 0.0f, 1.0f };
-    ENTROPY_FIELD(Vec3, scale) = { 1.0f, 1.0f, 1.0f };
-};
-
-// ============================================================================
-// Example 2: Component with various property types
-// ============================================================================
-
-/**
- * @brief Player component demonstrating multiple property types
- */
-struct Player
-{
-    ENTROPY_REGISTER_TYPE(Player);
-
-    ENTROPY_FIELD(int32_t, id) = 0;
-    ENTROPY_FIELD(std::string, name) = "Player";
-    ENTROPY_FIELD(float, health) = 100.0f;
-    ENTROPY_FIELD(bool, isAlive) = true;
-    ENTROPY_FIELD(Vec3, velocity) = { 0.0f, 0.0f, 0.0f };
-};
+// Transform, Player and Light (Examples 1-3) are declared in SchemaGenerationExampleTypes.h;
+// entropy-reflect generates a ReflectedType table for each from its markers.
 
 // ============================================================================
 // Example 3: Component with enum (requires custom mapping)
 // ============================================================================
-
-/**
- * @brief Light type enumeration
- */
-enum class LightType : uint32_t
-{
-    Point = 0,
-    Directional = 1,
-    Spot = 2
-};
-
-/**
- * @brief Light component with enum field
- */
-struct Light
-{
-    ENTROPY_REGISTER_TYPE(Light);
-
-    ENTROPY_FIELD(LightType, lightType) = LightType::Point;
-    ENTROPY_FIELD(Vec3, color) = { 1.0f, 1.0f, 1.0f };
-    ENTROPY_FIELD(float, intensity) = 1.0f;
-    ENTROPY_FIELD(float, range) = 10.0f;
-};
 
 // Register enum mapping (required for enums)
 namespace EntropyEngine::Networking
@@ -101,7 +48,8 @@ struct TypeToPropertyType<LightType>
 // ============================================================================
 
 // If your application uses third-party vector libraries (e.g., GLM),
-// you can extend the type mapping system.
+// you can extend the type mapping system. Offsets and sizes come from the generated table,
+// so your own loop over its fields maps the type spelling and calls ComponentSchema::create.
 //
 // IMPORTANT: Runtime mapping functions must be defined in YOUR application's
 // namespace (not EntropyEngine::Networking) to avoid infinite recursion.
@@ -109,7 +57,6 @@ struct TypeToPropertyType<LightType>
 // #include <glm/glm.hpp>
 //
 // namespace MyApp {
-//     using namespace EntropyEngine::Core::TypeSystem;
 //     using namespace EntropyEngine::Networking;
 //
 //     // Compile-time mapping (in EntropyEngine::Networking namespace)
@@ -120,16 +67,13 @@ struct TypeToPropertyType<LightType>
 //     }
 //
 //     // Runtime mapping (in YOUR namespace, calls EntropyEngine::Networking:: fallback)
-//     inline std::optional<PropertyType> mapTypeIdToPropertyType(TypeID typeId) {
-//         if (typeId == createTypeId<glm::vec3>()) return PropertyType::Vec3;
-//         // Fall back to EntropyNetworking defaults
-//         return ::EntropyEngine::Networking::mapTypeIdToPropertyType(typeId);
-//     }
+//     inline std::optional<PropertyType> mapReflectedTypeToPropertyType(std::string_view type) {
+//         if (type == "glm::vec3") {
+//             return PropertyType::Vec3;
+//         }
 //
-//     inline size_t getFieldSize(TypeID typeId) {
-//         if (typeId == createTypeId<glm::vec3>()) return sizeof(glm::vec3);
 //         // Fall back to EntropyNetworking defaults
-//         return ::EntropyEngine::Networking::getFieldSize(typeId);
+//         return ::EntropyEngine::Networking::mapReflectedTypeToPropertyType(type);
 //     }
 // }
 //
@@ -164,7 +108,7 @@ int main() {
 
     ENTROPY_LOG_INFO("--- Example 1: Auto-generate Transform schema ---");
 
-    auto transformResult = generateComponentSchema<Transform>("ExampleApp", 1, true);
+    auto transformResult = generateComponentSchema(ExampleTransformReflectedType, "ExampleApp", 1, true);
 
     if (transformResult.failed()) {
         ENTROPY_LOG_ERROR("Failed to generate Transform schema: " + transformResult.errorMessage);
@@ -188,7 +132,7 @@ int main() {
 
     ENTROPY_LOG_INFO("--- Example 2: Auto-generate Player schema ---");
 
-    auto playerResult = generateComponentSchema<Player>("ExampleApp", 1, false);
+    auto playerResult = generateComponentSchema(ExamplePlayerReflectedType, "ExampleApp", 1, false);
 
     if (playerResult.success()) {
         printSchema(playerResult.value);
@@ -205,7 +149,7 @@ int main() {
 
     ENTROPY_LOG_INFO("--- Example 3: Auto-generate Light schema (with enum) ---");
 
-    auto lightResult = generateComponentSchema<Light>("ExampleApp", 1, true);
+    auto lightResult = generateComponentSchema(ExampleLightReflectedType, "ExampleApp", 1, true);
 
     if (lightResult.success()) {
         printSchema(lightResult.value);
@@ -236,7 +180,7 @@ int main() {
     ENTROPY_LOG_INFO("--- Example 5: Schema compatibility ---");
 
     // Generate a second version of Transform with same structure
-    auto transformV2Result = generateComponentSchema<Transform>("ExampleApp", 2, true);
+    auto transformV2Result = generateComponentSchema(ExampleTransformReflectedType, "ExampleApp", 2, true);
 
     if (transformV2Result.success()) {
         // Same structural hash (same fields)

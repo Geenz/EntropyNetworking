@@ -6,7 +6,7 @@ sidebar:
 
 # HTTP Client
 
-EntropyNetworking provides a high-performance, asynchronous HTTP client built on top of `libcurl`. It supports HTTP/1.1 and HTTP/2, automatic connection pooling, and request multiplexing.
+EntropyNetworking provides an HTTP client built on `libcurl` with blocking requests, streamed downloads, and automatic HTTP/1.1 and HTTP/2 negotiation.
 
 ## Basic Usage
 
@@ -51,7 +51,7 @@ while (!stream.isDone()) {
 
 ## Features
 
-*   **Connection Pooling**: Keeps connections alive to reuse SSL handshakes.
+*   Blocking requests reuse connections through a bounded idle handle pool. Call `closeIdle()` to close idle connections while active requests continue.
 *   **Thread Safety**: A single `HttpClient` instance can be shared across multiple threads.
 *   **Proxy Support**: Automatically respects `HTTP_PROXY` and `HTTPS_PROXY` environment variables.
 *   **Compression**: Automatically handles GZIP/Brotli decompression.

@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -126,6 +127,8 @@ public:
         return ConnectionType::Local;
     }
     ConnectionStats getStats() const override;
+    std::optional<PeerProcess> getPeerProcess() const override;
+    [[nodiscard]] Result<std::array<uint8_t, 32>> contractChannelBinding(bool localIsPresenter) const override;
 
     /**
      * @brief Starts the receive thread for adopted connections
@@ -153,6 +156,8 @@ private:
 
     std::string _socketPath;                                             ///< Socket path for client connections
     int _socket{-1};                                                     ///< Socket file descriptor
+    std::optional<PeerProcess> _peerProcess;  // Set once by the accepting constructor
+    std::atomic<uint32_t> _contractPeerPid{0};
     std::atomic<ConnectionState> _state{ConnectionState::Disconnected};  ///< Current connection state
 
     std::thread _receiveThread;            ///< Dedicated receive thread

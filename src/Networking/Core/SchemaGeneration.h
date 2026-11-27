@@ -9,20 +9,21 @@
 
 /**
  * @file SchemaGeneration.h
- * @brief Auto-generation of ComponentSchema from EntropyCore reflection metadata
+ * @brief Auto-generation of ComponentSchema from generated reflection tables
  *
- * Provides utilities to automatically generate ComponentSchema definitions from
- * types registered with EntropyCore's ENTROPY_REGISTER_TYPE and ENTROPY_FIELD macros.
+ * Provides utilities to automatically generate ComponentSchema definitions from the
+ * ReflectedType tables that entropy-reflect's cpp-reflect set generates for types marked
+ * with ENTROPY_CLASS() and ENTROPY_FIELD().
  * Eliminates manual PropertyDefinition boilerplate.
  */
 
 #pragma once
 
-#include <TypeSystem/Reflection.h>
-
 #include <format>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <optional>
+#include <string_view>
 #include <type_traits>
 
 #include "ComponentSchema.h"
@@ -34,8 +35,6 @@ namespace EntropyEngine
 {
 namespace Networking
 {
-
-using namespace EntropyEngine::Core::TypeSystem;
 
 /**
  * @brief Compile-time mapping from C++ types to PropertyType enum
@@ -173,182 +172,167 @@ struct TypeToPropertyType<T>
 };
 
 /**
- * @brief Runtime mapping from TypeID to PropertyType
+ * @brief Runtime mapping from a reflected field's type spelling to PropertyType
  *
- * Dispatches TypeID comparison to known types. Required because TypeID
- * is runtime hash-based (not compile-time constexpr).
+ * The spelling is ReflectedField::type, the field type as written in the marked header: an alias
+ * keeps its qualified name ("EntropyEngine::Networking::Vec3") and a record is spelled with a
+ * leading "::" ("::std::vector<float>"). Enums are not mapped, so a component with an enum
+ * field fails generation.
  *
- * Applications can extend this by adding their own type checks:
+ * Applications that build a schema from a table themselves can wrap this to add their own spellings:
  * @code
- * inline std::optional<PropertyType> mapTypeIdToPropertyType(TypeID typeId) {
+ * inline std::optional<PropertyType> mapReflectedTypeToPropertyType(std::string_view type) {
  *     // Check application types first
- *     if (typeId == createTypeId<MyCustomType>()) return PropertyType::Int32;
+ *     if (type == "MyApp::MyCustomType") {
+ *         return PropertyType::Int32;
+ *     }
  *
  *     // Fall back to EntropyNetworking defaults
- *     return EntropyEngine::Networking::mapTypeIdToPropertyTypeDefault(typeId);
+ *     return ::EntropyEngine::Networking::mapReflectedTypeToPropertyType(type);
  * }
  * @endcode
  *
- * @param typeId TypeID from FieldInfo
+ * @param type Field type spelling from ReflectedField::type
  * @return PropertyType if mapped, nullopt otherwise
  */
-inline std::optional<PropertyType> mapTypeIdToPropertyType(TypeID typeId) {
-    // Fundamental types
-    if (typeId == createTypeId<int32_t>()) return PropertyType::Int32;
-    if (typeId == createTypeId<int64_t>()) return PropertyType::Int64;
-    if (typeId == createTypeId<uint64_t>()) return PropertyType::Int64;
-    if (typeId == createTypeId<float>()) return PropertyType::Float32;
-    if (typeId == createTypeId<double>()) return PropertyType::Float64;
-    if (typeId == createTypeId<bool>()) return PropertyType::Bool;
-    if (typeId == createTypeId<std::string>()) return PropertyType::String;
+inline std::optional<PropertyType> mapReflectedTypeToPropertyType(std::string_view type) {
+    if (type == "int32_t" || type == "int") {
+        return PropertyType::Int32;
+    }
 
-    // Vector/quaternion types (Vec2/Vec3/Vec4/Quat are aliases for glm types)
-    if (typeId == createTypeId<Vec2>()) return PropertyType::Vec2;
-    if (typeId == createTypeId<Vec3>()) return PropertyType::Vec3;
-    if (typeId == createTypeId<Vec4>()) return PropertyType::Vec4;
-    if (typeId == createTypeId<Quat>()) return PropertyType::Quat;
+    if (type == "int64_t" || type == "uint64_t") {
+        return PropertyType::Int64;
+    }
+
+    if (type == "float") {
+        return PropertyType::Float32;
+    }
+
+    if (type == "double") {
+        return PropertyType::Float64;
+    }
+
+    if (type == "bool") {
+        return PropertyType::Bool;
+    }
+
+    if (type == "std::string") {
+        return PropertyType::String;
+    }
+
+    // Vec2/Vec3/Vec4/Quat are aliases for glm types
+    if (type == "EntropyEngine::Networking::Vec2" || type == "glm::vec2") {
+        return PropertyType::Vec2;
+    }
+
+    if (type == "EntropyEngine::Networking::Vec3" || type == "glm::vec3") {
+        return PropertyType::Vec3;
+    }
+
+    if (type == "EntropyEngine::Networking::Vec4" || type == "glm::vec4") {
+        return PropertyType::Vec4;
+    }
+
+    if (type == "EntropyEngine::Networking::Quat" || type == "glm::quat") {
+        return PropertyType::Quat;
+    }
 
     // Array types
-    if (typeId == createTypeId<std::vector<uint8_t>>()) return PropertyType::Bytes;
-    if (typeId == createTypeId<std::vector<int32_t>>()) return PropertyType::Int32Array;
-    if (typeId == createTypeId<std::vector<int64_t>>()) return PropertyType::Int64Array;
-    if (typeId == createTypeId<std::vector<uint64_t>>()) return PropertyType::Int64Array;
-    if (typeId == createTypeId<std::vector<float>>()) return PropertyType::Float32Array;
-    if (typeId == createTypeId<std::vector<Vec3>>()) return PropertyType::Vec3Array;
+    if (type == "::std::vector<uint8_t>") {
+        return PropertyType::Bytes;
+    }
+
+    if (type == "::std::vector<int32_t>" || type == "::std::vector<int>") {
+        return PropertyType::Int32Array;
+    }
+
+    if (type == "::std::vector<int64_t>" || type == "::std::vector<uint64_t>") {
+        return PropertyType::Int64Array;
+    }
+
+    if (type == "::std::vector<float>") {
+        return PropertyType::Float32Array;
+    }
+
+    if (type == "::std::vector<EntropyEngine::Networking::Vec3>" || type == "::std::vector<glm::vec3>") {
+        return PropertyType::Vec3Array;
+    }
 
     return std::nullopt;
 }
 
 /**
- * @brief Runtime field size lookup
+ * @brief Auto-generate ComponentSchema from a generated reflection table
  *
- * Workaround for FieldInfo not containing size information.
- *
- * TODO: Submit PR to EntropyCore to add size_t to FieldInfo,
- * eliminating need for this dispatch table.
- *
- * Applications can extend this by adding their own type checks:
- * @code
- * inline size_t getFieldSize(TypeID typeId) {
- *     // Check application types first
- *     if (typeId == createTypeId<MyCustomType>()) return sizeof(MyCustomType);
- *
- *     // Fall back to EntropyNetworking defaults
- *     return EntropyEngine::Networking::getFieldSizeDefault(typeId);
- * }
- * @endcode
- *
- * @param typeId TypeID from FieldInfo
- * @return Field size in bytes, or 0 if unknown
- */
-inline size_t getFieldSize(TypeID typeId) {
-    // Fundamental types
-    if (typeId == createTypeId<int32_t>()) return sizeof(int32_t);
-    if (typeId == createTypeId<int64_t>()) return sizeof(int64_t);
-    if (typeId == createTypeId<uint64_t>()) return sizeof(uint64_t);
-    if (typeId == createTypeId<float>()) return sizeof(float);
-    if (typeId == createTypeId<double>()) return sizeof(double);
-    if (typeId == createTypeId<bool>()) return sizeof(bool);
-    if (typeId == createTypeId<std::string>()) return sizeof(std::string);
-
-    // Vector/quaternion types (Vec2/Vec3/Vec4/Quat are aliases for glm types)
-    if (typeId == createTypeId<Vec2>()) return sizeof(Vec2);
-    if (typeId == createTypeId<Vec3>()) return sizeof(Vec3);
-    if (typeId == createTypeId<Vec4>()) return sizeof(Vec4);
-    if (typeId == createTypeId<Quat>()) return sizeof(Quat);
-
-    // Array types (container size, not element count)
-    if (typeId == createTypeId<std::vector<uint8_t>>()) return sizeof(std::vector<uint8_t>);
-    if (typeId == createTypeId<std::vector<int32_t>>()) return sizeof(std::vector<int32_t>);
-    if (typeId == createTypeId<std::vector<int64_t>>()) return sizeof(std::vector<int64_t>);
-    if (typeId == createTypeId<std::vector<uint64_t>>()) return sizeof(std::vector<uint64_t>);
-    if (typeId == createTypeId<std::vector<float>>()) return sizeof(std::vector<float>);
-    if (typeId == createTypeId<std::vector<Vec3>>()) return sizeof(std::vector<Vec3>);
-
-    return 0;
-}
-
-/**
- * @brief Auto-generate ComponentSchema from TypeInfo reflection
- *
- * Eliminates manual PropertyDefinition boilerplate by extracting field
- * information from ENTROPY_FIELD macro registrations.
+ * Eliminates manual PropertyDefinition boilerplate by reading the name, size and fields
+ * that entropy-reflect's cpp-reflect set recorded for a marked type. Offsets and sizes
+ * are the table's, so the schema matches this compiler's layout.
  *
  * Requirements:
- * - Component must use ENTROPY_REGISTER_TYPE macro
- * - All reflected fields must use ENTROPY_FIELD macro
- * - Field types must be mapped in TypeToPropertyType specializations or mapTypeIdToPropertyType()
+ * - Component must be marked with ENTROPY_CLASS()
+ * - All reflected fields must be marked with ENTROPY_FIELD()
+ * - Reflected fields must not be bit-fields, which have no byte offset
+ * - Field type spellings must be mapped by mapReflectedTypeToPropertyType()
  *
  * Example:
  * @code
- * struct Transform {
- *     ENTROPY_REGISTER_TYPE(Transform);
- *     ENTROPY_FIELD(Vec3, position) = {0.0f, 0.0f, 0.0f};
- *     ENTROPY_FIELD(Quat, rotation) = {0.0f, 0.0f, 0.0f, 1.0f};
- *     ENTROPY_FIELD(Vec3, scale) = {1.0f, 1.0f, 1.0f};
+ * struct ENTROPY_CLASS() Transform {
+ *     ENTROPY_FIELD()
+ *     Vec3 position = {0.0f, 0.0f, 0.0f};
+ *     ENTROPY_FIELD()
+ *     Quat rotation = {0.0f, 0.0f, 0.0f, 1.0f};
+ *     ENTROPY_FIELD()
+ *     Vec3 scale = {1.0f, 1.0f, 1.0f};
  * };
  *
- * auto result = generateComponentSchema<Transform>("MyApp", 1, true);
+ * auto result = generateComponentSchema(MyAppTransformReflectedType, "MyApp", 1, true);
  * if (result.success()) {
  *     ComponentSchema schema = result.value;
  *     // Register with ComponentSchemaRegistry...
  * }
  * @endcode
  *
- * @tparam T Component type with reflection (must have ENTROPY_REGISTER_TYPE)
+ * @tparam ReflectedRecord Generated table type with name, size, fields and fieldCount (ReflectedType)
+ * @param type Generated table of the component
  * @param appId Application identifier (e.g., "CanvasEngine")
  * @param schemaVersion Schema version number (increment on breaking changes)
  * @param isPublic Whether to publish for discovery (default: true)
  * @return Result with ComponentSchema on success, error on failure
  */
-template <typename T>
-Result<ComponentSchema> generateComponentSchema(const std::string& appId, uint32_t schemaVersion,
-                                                bool isPublic = true) {
-    // 1. Get TypeInfo for component
-    const auto* typeInfo = TypeInfo::get<T>();
-    if (!typeInfo) {
-        return Result<ComponentSchema>::err(
-            NetworkError::InvalidParameter,
-            std::format("Type '{}' not registered with ENTROPY_REGISTER_TYPE", typeid(T).name()));
-    }
-
-    // 2. Extract component name from TypeInfo
-    std::string componentName{typeInfo->getName()};
-
-    // 3. Build PropertyDefinition list from FieldInfo
+template <typename ReflectedRecord>
+Result<ComponentSchema> generateComponentSchema(const ReflectedRecord& type, const std::string& appId,
+                                                uint32_t schemaVersion, bool isPublic = true) {
     std::vector<PropertyDefinition> properties;
-    properties.reserve(typeInfo->getFields().size());
+    properties.reserve(type.fieldCount);
 
-    for (const auto& field : typeInfo->getFields()) {
-        // Map TypeID → PropertyType
-        std::optional<PropertyType> propType = mapTypeIdToPropertyType(field.type);
+    for (size_t fieldIndex = 0; fieldIndex < type.fieldCount; ++fieldIndex) {
+        const auto& field = type.fields[fieldIndex];
 
-        if (!propType.has_value()) {
-            return Result<ComponentSchema>::err(NetworkError::InvalidParameter,
-                                                std::format("Field '{}' has unmapped type (TypeID: {}, hash: {})",
-                                                            field.name, field.type.prettyName(), field.type.id));
-        }
-
-        // Get field size
-        size_t fieldSize = getFieldSize(field.type);
-        if (fieldSize == 0) {
+        if (field.bitWidth != 0) {
             return Result<ComponentSchema>::err(
                 NetworkError::InvalidParameter,
-                std::format("Field '{}' has unknown size (TypeID: {})", field.name, field.type.prettyName()));
+                std::format("Field '{}' is a bit-field, which has no byte offset", field.name));
+        }
+
+        std::optional<PropertyType> propType = mapReflectedTypeToPropertyType(field.type);
+
+        if (!propType.has_value()) {
+            return Result<ComponentSchema>::err(
+                NetworkError::InvalidParameter,
+                std::format("Field '{}' has unmapped type '{}'", field.name, field.type));
         }
 
         PropertyDefinition def{.name = std::string(field.name),
                                .type = propType.value(),
                                .offset = field.offset,
-                               .size = fieldSize,
+                               .size = field.size,
                                .required = true,
                                .defaultValue = std::nullopt};
 
         properties.push_back(std::move(def));
     }
 
-    // 4. Create ComponentSchema with validation
-    return ComponentSchema::create(appId, componentName, schemaVersion, properties, sizeof(T), isPublic);
+    return ComponentSchema::create(appId, std::string(type.name), schemaVersion, properties, type.size, isPublic);
 }
 
 }  // namespace Networking

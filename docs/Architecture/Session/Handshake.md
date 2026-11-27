@@ -36,7 +36,7 @@ sequenceDiagram
 
 ## Structure
 
-Defined in `entropy.capnp`:
+The ordinary client handshake is declared in `src/Networking/Protocol/Definition/Connection.h`. The generated Cap’n Proto body includes the following fields. Paired Canvas admission uses the generated session contract.
 
 ```capnp
 struct Handshake {
@@ -48,6 +48,11 @@ struct Handshake {
     supportsSchemaMetadata @3 :Bool = false;  # Supports required/defaultValue in PropertyDefinitionData
     supportsSchemaAck @4 :Bool = false;       # Supports acknowledgment of schema registration
     supportsSchemaAdvert @5 :Bool = false;    # Supports schema advertisement/discovery
+    instanceToken @6 :Data;
+    manifest @7 :Text;
+    launchId @8 :Data;
+    coreDescriptorDigest @9 :Text;
+    contractExchange @10 :Data;
 }
 ```
 

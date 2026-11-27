@@ -48,6 +48,32 @@ TEST(ComponentSchemaRegistryTests, RegisterSchema_Idempotent) {
     EXPECT_EQ(result1.value, result2.value);
 }
 
+TEST(ComponentSchemaRegistryTests, RegisterSchema_DifferentLayoutConflicts) {
+    ComponentSchemaRegistry registry;
+
+    std::vector<PropertyDefinition> propertiesA = {
+        {"position", PropertyType::Vec3, 0, 12}
+    };
+
+    std::vector<PropertyDefinition> propertiesB = {
+        {"position", PropertyType::Vec3, 4, 12}
+    };
+
+    auto schemaA = ComponentSchema::create("App", "Transform", 1, propertiesA, 12, false);
+    auto schemaB = ComponentSchema::create("App", "Transform", 1, propertiesB, 16, false);
+    ASSERT_TRUE(schemaA.success());
+    ASSERT_TRUE(schemaB.success());
+    ASSERT_EQ(schemaA.value.typeHash, schemaB.value.typeHash);
+    ASSERT_TRUE(schemaA.value.canReadFrom(schemaB.value).failed());
+
+    auto first = registry.registerSchema(schemaA.value);
+    ASSERT_TRUE(first.success());
+
+    auto second = registry.registerSchema(schemaB.value);
+    EXPECT_TRUE(second.failed());
+    EXPECT_EQ(second.error, NetworkError::SchemaAlreadyExists);
+}
+
 TEST(ComponentSchemaRegistryTests, GetSchema_Found) {
     ComponentSchemaRegistry registry;
 

@@ -9,16 +9,87 @@
 
 #include "WebRTCConnection.h"
 
+#include <Crypto/SHA256.h>
 #include <EntropyCore.h>
 #include <Logging/Logger.h>
 
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 
 namespace EntropyEngine::Networking
 {
+
+static constexpr int CONTRACT_SDP_MAX_SIZE = 64 * 1024;
+
+static std::optional<std::array<uint8_t, 32>> readContractFingerprint(std::string_view description) {
+    if (description.size() >= CONTRACT_SDP_MAX_SIZE || description.find('\0') != std::string_view::npos) {
+        return std::nullopt;
+    }
+
+    constexpr std::string_view FINGERPRINT_PREFIX = "a=fingerprint:";
+    constexpr std::string_view SHA256_PREFIX = "sha-256 ";
+    std::string_view fingerprint;
+    bool hasApplication = false;
+
+    while (!description.empty()) {
+        const auto end = description.find('\n');
+        auto line = description.substr(0, end);
+
+        if (line.ends_with('\r')) {
+            line.remove_suffix(1);
+        }
+
+        if (line.starts_with("m=")) {
+            if (hasApplication || !line.starts_with("m=application ")) {
+                return std::nullopt;
+            }
+
+            hasApplication = true;
+        } else if (line.starts_with(FINGERPRINT_PREFIX)) {
+            line.remove_prefix(FINGERPRINT_PREFIX.size());
+
+            if (!fingerprint.empty() || !line.starts_with(SHA256_PREFIX)) {
+                return std::nullopt;
+            }
+
+            fingerprint = line.substr(SHA256_PREFIX.size());
+
+            if (fingerprint.size() != 32 * 3 - 1) {
+                return std::nullopt;
+            }
+        }
+
+        if (end == std::string_view::npos) {
+            break;
+        }
+
+        description.remove_prefix(end + 1);
+    }
+
+    if (!hasApplication || fingerprint.empty()) {
+        return std::nullopt;
+    }
+
+    std::array<uint8_t, 32> digest{};
+
+    for (size_t index = 0; index < digest.size(); ++index) {
+        const char* octet = fingerprint.data() + index * 3;
+        unsigned value = 0;
+        const auto parsed = std::from_chars(octet, octet + 2, value, 16);
+
+        if (parsed.ec != std::errc{} || parsed.ptr != octet + 2 || (index != 0 && octet[-1] != ':')) {
+            return std::nullopt;
+        }
+
+        digest[index] = static_cast<uint8_t>(value);
+    }
+
+    return digest;
+}
 
 // Debug helpers for readable logs
 static const char* rtcStateToString(rtcState s) {
@@ -522,15 +593,16 @@ void WebRTCConnection::onMessageCallback(int id, const char* message, int size, 
     if (!guard.isValid()) return;
     auto* self = guard.getConnection();
 
-    // Hot path: removed per-message DEBUG logging (was killing throughput at scale)
-    // Defensive: drop empty/erroneous frames to avoid huge allocations on negative sizes
-    if (size <= 0) return;
+    int maxMessageSize = self->_config.maxMessageSize;
+    if (maxMessageSize <= 0) {
+        maxMessageSize = DEFAULT_WEBRTC_MAX_MESSAGE_SIZE;
+    }
 
-    // Performance note: This creates a vector (heap allocation) per message.
-    // For high message rates (>10K msg/s), consider:
-    // - Buffer pool with reusable vectors
-    // - Callback API accepting std::span<const uint8_t> (breaking change)
-    // Current approach prioritizes API simplicity over allocation efficiency.
+    if (!message || size <= 0 || size > maxMessageSize) {
+        return;
+    }
+
+    // libdatachannel only lends the message bytes for the callback.
     std::vector<uint8_t> data(reinterpret_cast<const uint8_t*>(message),
                               reinterpret_cast<const uint8_t*>(message) + size);
 
@@ -543,7 +615,7 @@ void WebRTCConnection::onMessageCallback(int id, const char* message, int size, 
         std::memory_order_relaxed);
 
     if (!self->isShuttingDown()) {
-        self->onMessageReceived(data);
+        self->onMessageReceived(std::move(data));
     }
 }
 
@@ -810,6 +882,57 @@ ConnectionStats WebRTCConnection::getStats() const {
     return _stats;
 }
 
+Result<std::array<uint8_t, 32>> WebRTCConnection::contractChannelBinding(bool localIsPresenter) const {
+    std::lock_guard<std::mutex> lock(_mutex);
+
+    if (_state != ConnectionState::Connected || _peerConnectionId < 0 || _dataChannelId < 0 ||
+        !rtcIsOpen(_dataChannelId)) {
+        return Result<std::array<uint8_t, 32>>::err(NetworkError::ConnectionClosed, "WebRTC data channel is not open");
+    }
+
+    if (_contractRemoteFingerprintUnusable || !_contractRemoteFingerprint) {
+        return Result<std::array<uint8_t, 32>>::err(NetworkError::HandshakeFailed,
+                                                    "WebRTC has no unambiguous SHA-256 DTLS peer fingerprint");
+    }
+
+    // An open data channel requires DTLS fingerprint verification in libdatachannel's C API.
+    std::vector<char> description(CONTRACT_SDP_MAX_SIZE);
+    const int remoteSize = rtcGetRemoteDescription(_peerConnectionId, description.data(), CONTRACT_SDP_MAX_SIZE);
+
+    if (remoteSize <= 1 || remoteSize > CONTRACT_SDP_MAX_SIZE ||
+        readContractFingerprint({description.data(), static_cast<size_t>(remoteSize - 1)}) !=
+            _contractRemoteFingerprint) {
+        return Result<std::array<uint8_t, 32>>::err(NetworkError::HandshakeFailed,
+                                                    "Negotiated WebRTC DTLS peer fingerprint differs from pinned SDP");
+    }
+
+    const int localSize = rtcGetLocalDescription(_peerConnectionId, description.data(), CONTRACT_SDP_MAX_SIZE);
+
+    if (localSize <= 1 || localSize > CONTRACT_SDP_MAX_SIZE) {
+        return Result<std::array<uint8_t, 32>>::err(NetworkError::HandshakeFailed,
+                                                    "Negotiated WebRTC local description unavailable");
+    }
+
+    const auto localFingerprint = readContractFingerprint({description.data(), static_cast<size_t>(localSize - 1)});
+
+    if (!localFingerprint || !rtcIsOpen(_dataChannelId)) {
+        return Result<std::array<uint8_t, 32>>::err(NetworkError::HandshakeFailed,
+                                                    "WebRTC has no usable local DTLS fingerprint on an open channel");
+    }
+
+    const auto* presenterFingerprint = &*localFingerprint;
+    const auto* receiverFingerprint = &*_contractRemoteFingerprint;
+
+    if (!localIsPresenter) {
+        std::swap(presenterFingerprint, receiverFingerprint);
+    }
+
+    Core::Crypto::SHA256 binding("Volary contract channel v1:webrtc-dtls:");
+    binding.update(presenterFingerprint->data(), presenterFingerprint->size());
+    binding.update(receiverFingerprint->data(), receiverFingerprint->size());
+    return Result<std::array<uint8_t, 32>>::ok(binding.getDigest());
+}
+
 Result<void> WebRTCConnection::setRemoteDescription(const std::string& type, const std::string& sdp) {
     std::vector<std::pair<std::string, std::string>> toFlush;
     int pcId = -1;
@@ -837,6 +960,15 @@ Result<void> WebRTCConnection::setRemoteDescription(const std::string& type, con
         if (_ignoreOffer.load(std::memory_order_acquire)) {
             ENTROPY_LOG_WARNING("Impolite peer ignoring offer collision");
             return Result<void>::ok();  // Early return - ignore the offer
+        }
+
+        // The active DTLS association can outlive SDP renegotiation.
+        const auto fingerprint = readContractFingerprint(sdp);
+
+        if (!fingerprint || (_contractRemoteFingerprint && _contractRemoteFingerprint != fingerprint)) {
+            _contractRemoteFingerprintUnusable = true;
+        } else {
+            _contractRemoteFingerprint = fingerprint;
         }
 
         // Track if we're setting a remote answer
@@ -1089,7 +1221,14 @@ void WebRTCConnection::onNamedChannelMessageCallback(int id, const char* message
     if (!guard.isValid()) return;
     auto* self = guard.getConnection();
 
-    if (size <= 0) return;
+    int maxMessageSize = self->_config.maxMessageSize;
+    if (maxMessageSize <= 0) {
+        maxMessageSize = DEFAULT_WEBRTC_MAX_MESSAGE_SIZE;
+    }
+
+    if (!message || size <= 0 || size > maxMessageSize) {
+        return;
+    }
 
     // Get channel label to identify which channel this is.
     // rtcGetDataChannelLabel returns length INCLUDING null terminator, or negative on error.
@@ -1118,7 +1257,7 @@ void WebRTCConnection::onNamedChannelMessageCallback(int id, const char* message
     // Route to channel-specific callback in base class
     if (!self->isShuttingDown()) {
         ENTROPY_LOG_DEBUG(std::format("Named channel '{}' received {} bytes (id={})", channelLabel, size, id));
-        self->onChannelMessageReceived(channelLabel, data);
+        self->onChannelMessageReceived(channelLabel, std::move(data));
     }
 }
 
