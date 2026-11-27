@@ -81,8 +81,9 @@ SessionManager sessMgr(&connMgr, 512);
 auto conn = connMgr.openLocalConnection("/tmp/entropy.sock");
 conn.connect();
 
-// Create session
+// Create session, install callbacks, then start processing received messages
 auto session = sessMgr.createSession(conn);
+sessMgr.startSession(session);
 
 // Send entity created
 session.sendEntityCreated(
@@ -247,12 +248,12 @@ All public methods are thread-safe:
 ### Requirements
 
 - C++20 compiler (Clang, GCC, MSVC)
-- CMake 3.20+
+- CMake 3.28+
 - vcpkg for dependency management
+- EntropyCore and EntropyReflect from the same revision as Networking. A standalone source build needs the target-property reflection API and the native reflection tools. Set `CMAKE_PREFIX_PATH` to their installed prefix.
 
 ### Dependencies (via vcpkg)
 
-- EntropyCore
 - Cap'n Proto (protocol serialization)
 - libdatachannel (WebRTC)
 - OpenSSL
@@ -262,7 +263,7 @@ All public methods are thread-safe:
 
 ```bash
 # Configure
-cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=[vcpkg-root]/scripts/buildsystems/vcpkg.cmake
+cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=[vcpkg-root]/scripts/buildsystems/vcpkg.cmake -DCMAKE_PREFIX_PATH=[current-core-and-reflect-prefix]
 
 # Build library
 cmake --build build --target EntropyNetworking

@@ -9,14 +9,17 @@
 
 #pragma once
 
-#include "ComponentSchema.h"
+#include <optional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
-#include <shared_mutex>
-#include <optional>
 
-namespace EntropyEngine {
-namespace Networking {
+#include "ComponentSchema.h"
+
+namespace EntropyEngine
+{
+namespace Networking
+{
 
 /**
  * @brief Thread-safe registry for component schemas
@@ -40,16 +43,35 @@ namespace Networking {
  * - Structural hash indexing for fast compatibility queries
  * - Public/private schema separation
  */
-class ComponentSchemaRegistry {
+class ComponentSchemaRegistry
+{
 public:
     /// Callback invoked when a schema is published (made public)
-    using SchemaPublishedCallback = std::function<void(ComponentTypeHash typeHash,
-                                                        const ComponentSchema& schema)>;
+    using SchemaPublishedCallback = std::function<void(ComponentTypeHash typeHash, const ComponentSchema& schema)>;
 
     /// Callback invoked when a schema is unpublished (made private)
     using SchemaUnpublishedCallback = std::function<void(ComponentTypeHash typeHash)>;
 
+    /// Callback for auto-registration during construction
+    using SchemaRegistrationCallback = std::function<void(ComponentSchemaRegistry&)>;
+
     ComponentSchemaRegistry() = default;
+
+    /**
+     * @brief Construct with auto-registration callback
+     *
+     * Allows registering schemas during construction, e.g., for built-in schemas.
+     *
+     * @param initCallback Function called during construction to register schemas
+     *
+     * @code
+     * ComponentSchemaRegistry registry([](ComponentSchemaRegistry& reg) {
+     *     EntropyCanvas::Schema::registerBuiltinSchemas(reg);
+     * });
+     * @endcode
+     */
+    explicit ComponentSchemaRegistry(SchemaRegistrationCallback initCallback);
+
     ~ComponentSchemaRegistry() = default;
 
     // Non-copyable, non-movable
@@ -62,7 +84,8 @@ public:
      * @brief Register a component schema
      *
      * Schemas are private by default unless isPublic=true.
-     * Re-registering the same schema (same typeHash) is idempotent.
+     * Re-registering the same schema is idempotent; another schema under the same typeHash,
+     * a layout canReadFrom rejects included, fails with SchemaAlreadyExists.
      *
      * @param schema Component schema to register
      * @return Result with ComponentTypeHash on success
@@ -117,9 +140,7 @@ public:
      *
      * @threadsafety Thread-safe (read lock)
      */
-    std::vector<ComponentTypeHash> findCompatibleSchemas(
-        ComponentTypeHash typeHash
-    ) const;
+    std::vector<ComponentTypeHash> findCompatibleSchemas(ComponentTypeHash typeHash) const;
 
     /**
      * @brief Check if two schemas are structurally compatible
@@ -147,10 +168,7 @@ public:
      *
      * @threadsafety Thread-safe (read lock)
      */
-    Result<void> validateDetailedCompatibility(
-        ComponentTypeHash source,
-        ComponentTypeHash target
-    ) const;
+    Result<void> validateDetailedCompatibility(ComponentTypeHash source, ComponentTypeHash target) const;
 
     /**
      * @brief Check if schema is registered
@@ -269,5 +287,5 @@ private:
     SchemaUnpublishedCallback _schemaUnpublishedCallback;
 };
 
-} // namespace Networking
-} // namespace EntropyEngine
+}  // namespace Networking
+}  // namespace EntropyEngine

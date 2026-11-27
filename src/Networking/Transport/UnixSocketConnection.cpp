@@ -10,33 +10,87 @@
 #if defined(__unix__) || defined(__APPLE__)
 
 #include "UnixSocketConnection.h"
+
+#include <Crypto/SHA256.h>
+#include <Logging/Logger.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <arpa/inet.h>
-#include <cstring>
-#include <cstddef>
-#include <chrono>
-#include <cerrno>
-#include "../Core/ConnectionTypes.h"
-#include <Logging/Logger.h>
 
-namespace EntropyEngine::Networking {
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <system_error>
+#include <utility>
+
+#include "../Core/ConnectionTypes.h"
+
+namespace EntropyEngine::Networking
+{
 
 // Message framing: [4-byte length][payload]
 static constexpr size_t FRAME_HEADER_SIZE = sizeof(uint32_t);
-static constexpr size_t MAX_MESSAGE_SIZE = 16 * 1024 * 1024; // 16MB
+static constexpr size_t MAX_MESSAGE_SIZE = 16 * 1024 * 1024;  // 16MB
 
-UnixSocketConnection::UnixSocketConnection(std::string socketPath)
-    : _socketPath(std::move(socketPath))
-{
+static uint32_t unixSocketPeerPid(int socket) {
+#if defined(__linux__)
+    struct ucred credentials{};
+    socklen_t length = sizeof(credentials);
+
+    if (::getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0 &&
+        length == sizeof(credentials) && credentials.pid > 0) {
+        return static_cast<uint32_t>(credentials.pid);
+    }
+#elif defined(__APPLE__) && defined(LOCAL_PEERPID)
+    pid_t pid = 0;
+    socklen_t length = sizeof(pid);
+
+    if (::getsockopt(socket, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 && length == sizeof(pid) && pid > 0) {
+        return static_cast<uint32_t>(pid);
+    }
+#else
+    (void)socket;
+#endif
+
+    return 0;
 }
 
-UnixSocketConnection::UnixSocketConnection(std::string socketPath, const ConnectionConfig* cfg)
-    : _socketPath(std::move(socketPath))
+#if defined(__linux__)
+namespace
 {
+
+struct HeldDescriptor
+{
+    explicit HeldDescriptor(int heldDescriptor) : descriptor(heldDescriptor) {}
+
+    ~HeldDescriptor() {
+        close(descriptor);
+    }
+
+    HeldDescriptor(const HeldDescriptor&) = delete;
+    HeldDescriptor& operator=(const HeldDescriptor&) = delete;
+
+    int descriptor;
+};
+
+}  // namespace
+#endif
+
+UnixSocketConnection::UnixSocketConnection(std::string socketPath) : _socketPath(std::move(socketPath)) {}
+
+UnixSocketConnection::UnixSocketConnection(std::string socketPath, const ConnectionConfig* cfg)
+    : _socketPath(std::move(socketPath)) {
     if (cfg) {
         _connectTimeoutMs = cfg->connectTimeoutMs;
         _sendPollTimeoutMs = cfg->sendPollTimeoutMs;
@@ -49,9 +103,7 @@ UnixSocketConnection::UnixSocketConnection(std::string socketPath, const Connect
 }
 
 UnixSocketConnection::UnixSocketConnection(int connectedSocketFd, std::string peerInfo)
-    : _socketPath(std::move(peerInfo))
-    , _socket(connectedSocketFd)
-{
+    : _socketPath(std::move(peerInfo)), _socket(connectedSocketFd) {
     // Socket is already connected - set it up for our use
 
     // Set non-blocking and preserve FD flags (CLOEXEC)
@@ -70,23 +122,90 @@ UnixSocketConnection::UnixSocketConnection(int connectedSocketFd, std::string pe
     setsockopt(_socket, SOL_SOCKET, SO_NOSIGPIPE, &set, sizeof(set));
 #endif
 
+    _contractPeerPid.store(unixSocketPeerPid(_socket), std::memory_order_relaxed);
+
     // Mark as connected (manager adoption will publish state)
     _state = ConnectionState::Connected;
 
     // Record connection time
     auto now = std::chrono::system_clock::now();
-    _connectTime.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
-        std::memory_order_release
-    );
-    _lastActivityTime.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
-        std::memory_order_release
-    );
+    _connectTime.store(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
+                       std::memory_order_release);
+    _lastActivityTime.store(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
+                            std::memory_order_release);
 
-    // Start receive thread
-    _shouldStop = false;
-    _receiveThread = std::thread([this]() { receiveLoop(); });
+    // NOTE: Receive thread NOT started here!
+    // ConnectionManager::adoptConnection() will call startReceiving() AFTER setting callbacks.
+    // This prevents race conditions where messages arrive before handlers are registered.
+
+#if defined(__linux__)
+    struct ucred credentials{};
+    socklen_t credentialsLength = sizeof(credentials);
+    int credentialsResult = ::getsockopt(_socket, SOL_SOCKET, SO_PEERCRED, &credentials, &credentialsLength);
+
+    if (credentialsResult != 0 || credentialsLength != sizeof(credentials) || credentials.pid <= 0) {
+        ENTROPY_LOG_WARNING(std::format("UnixSocketConnection: peer credentials unavailable for {} (result {}, pid {})",
+                                        _socketPath, credentialsResult, credentials.pid));
+        return;
+    }
+
+    int processDescriptor = -1;
+#if defined(SO_PEERPIDFD)
+    socklen_t processDescriptorLength = sizeof(processDescriptor);
+
+    if (::getsockopt(_socket, SOL_SOCKET, SO_PEERPIDFD, &processDescriptor, &processDescriptorLength) != 0) {
+        processDescriptor = -1;
+    }
+#endif
+
+    int executableDescriptor = ::open(std::format("/proc/{}/exe", credentials.pid).c_str(), O_RDONLY | O_CLOEXEC);
+
+    if (executableDescriptor < 0) {
+        ENTROPY_LOG_WARNING(std::format("UnixSocketConnection: cannot open the executable of peer process {}: {}",
+                                        credentials.pid, strerror(errno)));
+
+        if (processDescriptor >= 0) {
+            close(processDescriptor);
+        }
+
+        return;
+    }
+
+    auto executableHold = std::make_shared<const HeldDescriptor>(executableDescriptor);
+    bool sameProcess = false;
+
+    if (processDescriptor >= 0) {
+        // The pidfd names the process that called connect(); still alive after the open
+        // means its pid was not recycled, so the opened file is that process's executable.
+        pollfd processEntry{processDescriptor, POLLIN, 0};
+        sameProcess = ::poll(&processEntry, 1, 0) == 0;
+        close(processDescriptor);
+    } else {
+        pollfd socketEntry{_socket, POLLRDHUP, 0};
+        sameProcess = ::poll(&socketEntry, 1, 0) == 0;
+    }
+
+    if (!sameProcess) {
+        ENTROPY_LOG_WARNING(std::format("UnixSocketConnection: peer process {} exited before it could be identified",
+                                        credentials.pid));
+        return;
+    }
+
+    std::string heldExecutablePath = std::format("/proc/self/fd/{}", executableDescriptor);
+    std::error_code linkError;
+    std::filesystem::path displayPath = std::filesystem::read_symlink(heldExecutablePath, linkError);
+
+    if (linkError) {
+        ENTROPY_LOG_WARNING(std::format("UnixSocketConnection: cannot resolve the executable of peer process {}: {}",
+                                        credentials.pid, linkError.message()));
+        return;
+    }
+
+    _peerProcess = PeerProcess{static_cast<uint32_t>(credentials.pid), displayPath.string(),
+                               std::move(heldExecutablePath), std::move(executableHold)};
+    ENTROPY_LOG_DEBUG(std::format("UnixSocketConnection: peer process {} runs {}", credentials.pid,
+                                  _peerProcess->executablePath));
+#endif
 }
 
 UnixSocketConnection::~UnixSocketConnection() {
@@ -115,7 +234,7 @@ Result<void> UnixSocketConnection::connect() {
         onStateChanged(ConnectionState::Failed);
         ENTROPY_LOG_ERROR(std::string("Failed to create socket: ") + strerror(errno));
         return Result<void>::err(NetworkError::ConnectionClosed,
-            std::string("Failed to create socket: ") + strerror(errno));
+                                 std::string("Failed to create socket: ") + strerror(errno));
     }
 
 #if !defined(SOCK_NONBLOCK) || !defined(SOCK_CLOEXEC)
@@ -155,9 +274,7 @@ Result<void> UnixSocketConnection::connect() {
     strncpy(addr.sun_path, _socketPath.c_str(), sizeof(addr.sun_path) - 1);
 
     // Use BSD-portable sockaddr length for better portability
-    socklen_t addrlen = static_cast<socklen_t>(
-        offsetof(sockaddr_un, sun_path) + std::strlen(addr.sun_path)
-    );
+    socklen_t addrlen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + std::strlen(addr.sun_path));
 
     if (::connect(_socket, reinterpret_cast<sockaddr*>(&addr), addrlen) < 0) {
         if (errno == EINPROGRESS) {
@@ -174,7 +291,7 @@ Result<void> UnixSocketConnection::connect() {
                 onStateChanged(ConnectionState::Failed);
                 ENTROPY_LOG_ERROR(std::string("Poll failed during connect: ") + strerror(errno));
                 return Result<void>::err(NetworkError::ConnectionClosed,
-                    std::string("Poll failed: ") + strerror(errno));
+                                         std::string("Poll failed: ") + strerror(errno));
             }
 
             if (ret == 0) {
@@ -196,7 +313,7 @@ Result<void> UnixSocketConnection::connect() {
                 onStateChanged(ConnectionState::Failed);
                 ENTROPY_LOG_ERROR(std::string("getsockopt(SO_ERROR) failed: ") + strerror(errno));
                 return Result<void>::err(NetworkError::ConnectionClosed,
-                    std::string("getsockopt failed: ") + strerror(errno));
+                                         std::string("getsockopt failed: ") + strerror(errno));
             }
 
             if (error != 0) {
@@ -206,7 +323,7 @@ Result<void> UnixSocketConnection::connect() {
                 onStateChanged(ConnectionState::Failed);
                 ENTROPY_LOG_ERROR(std::string("Unix socket connect failed: ") + strerror(error));
                 return Result<void>::err(NetworkError::ConnectionClosed,
-                    std::string("Connection failed: ") + strerror(error));
+                                         std::string("Connection failed: ") + strerror(error));
             }
         } else {
             close(_socket);
@@ -215,30 +332,48 @@ Result<void> UnixSocketConnection::connect() {
             onStateChanged(ConnectionState::Failed);
             ENTROPY_LOG_ERROR(std::string("Failed to connect: ") + strerror(errno));
             return Result<void>::err(NetworkError::ConnectionClosed,
-                std::string("Failed to connect: ") + strerror(errno));
+                                     std::string("Failed to connect: ") + strerror(errno));
         }
     }
 
+    _contractPeerPid.store(unixSocketPeerPid(_socket), std::memory_order_relaxed);
     _state = ConnectionState::Connected;
     onStateChanged(ConnectionState::Connected);
     ENTROPY_LOG_INFO(std::string("Connected to ") + _socketPath);
 
     // Record connection time
     auto now = std::chrono::system_clock::now();
-    _connectTime.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
-        std::memory_order_release
-    );
-    _lastActivityTime.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
-        std::memory_order_release
-    );
+    _connectTime.store(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
+                       std::memory_order_release);
+    _lastActivityTime.store(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
+                            std::memory_order_release);
 
     // Start receive thread
     _shouldStop = false;
     _receiveThread = std::thread([this]() { receiveLoop(); });
 
     return Result<void>::ok();
+}
+
+Result<std::array<uint8_t, 32>> UnixSocketConnection::contractChannelBinding(bool localIsPresenter) const {
+    if (!isConnected()) {
+        return Result<std::array<uint8_t, 32>>::err(NetworkError::ConnectionClosed, "Unix socket is not connected");
+    }
+
+    uint32_t presenterPid = static_cast<uint32_t>(::getpid());
+    uint32_t receiverPid = _contractPeerPid.load(std::memory_order_relaxed);
+
+    if (receiverPid == 0) {
+        return Result<std::array<uint8_t, 32>>::err(NetworkError::HandshakeFailed, "Local Unix socket peer PID unavailable");
+    }
+
+    if (!localIsPresenter) {
+        std::swap(presenterPid, receiverPid);
+    }
+
+    Core::Crypto::SHA256 binding(std::format("Volary contract channel v1:unix-socket:{}:{}",
+                                             presenterPid, receiverPid));
+    return Result<std::array<uint8_t, 32>>::ok(binding.getDigest());
 }
 
 Result<void> UnixSocketConnection::disconnect() {
@@ -274,6 +409,16 @@ Result<void> UnixSocketConnection::disconnect() {
     onStateChanged(ConnectionState::Disconnected);
 
     return Result<void>::ok();
+}
+
+void UnixSocketConnection::startReceiving() {
+    // Only start if not already running and we're connected
+    if (_receiveThread.joinable() || _state != ConnectionState::Connected) {
+        return;
+    }
+
+    _shouldStop = false;
+    _receiveThread = std::thread([this]() { receiveLoop(); });
 }
 
 Result<void> UnixSocketConnection::send(const std::vector<uint8_t>& data) {
@@ -321,7 +466,7 @@ Result<void> UnixSocketConnection::sendInternal(const std::vector<uint8_t>& data
     size_t hdrSent = 0;
     int retryCount = 0;
     const int MAX_RETRIES = 100;
-    ssize_t sent; // Declare outside both loops
+    ssize_t sent;  // Declare outside both loops
 
     while (hdrSent < sizeof(lengthBE)) {
         sent = ::send(_socket, hdrPtr + hdrSent, sizeof(lengthBE) - hdrSent, sendFlags);
@@ -335,7 +480,7 @@ Result<void> UnixSocketConnection::sendInternal(const std::vector<uint8_t>& data
                 int ret = poll(&pfd, 1, _sendPollTimeoutMs);
                 if (ret < 0) {
                     return Result<void>::err(NetworkError::ConnectionClosed,
-                        std::string("Poll failed during header send: ") + strerror(errno));
+                                             std::string("Poll failed during header send: ") + strerror(errno));
                 }
                 if (ret == 0) {
                     if (++retryCount > _sendMaxPolls) {
@@ -346,15 +491,15 @@ Result<void> UnixSocketConnection::sendInternal(const std::vector<uint8_t>& data
                 continue;
             }
             return Result<void>::err(NetworkError::ConnectionClosed,
-                std::string("Failed to send frame header: ") + strerror(errno));
+                                     std::string("Failed to send frame header: ") + strerror(errno));
         }
         hdrSent += static_cast<size_t>(sent);
-        retryCount = 0; // Reset retry count on successful send
+        retryCount = 0;  // Reset retry count on successful send
     }
 
     // Send payload with proper EAGAIN handling
     size_t totalSent = 0;
-    retryCount = 0; // Reset for payload send
+    retryCount = 0;  // Reset for payload send
 
     while (totalSent < data.size()) {
         sent = ::send(_socket, data.data() + totalSent, data.size() - totalSent, sendFlags);
@@ -369,7 +514,7 @@ Result<void> UnixSocketConnection::sendInternal(const std::vector<uint8_t>& data
                 if (ret < 0) {
                     ENTROPY_LOG_ERROR(std::string("Poll failed during send: ") + strerror(errno));
                     return Result<void>::err(NetworkError::ConnectionClosed,
-                        std::string("Poll failed during send: ") + strerror(errno));
+                                             std::string("Poll failed during send: ") + strerror(errno));
                 }
                 if (ret == 0) {
                     if (++retryCount > _sendMaxPolls) {
@@ -381,26 +526,26 @@ Result<void> UnixSocketConnection::sendInternal(const std::vector<uint8_t>& data
             }
             ENTROPY_LOG_ERROR(std::string("Failed to send data: ") + strerror(errno));
             return Result<void>::err(NetworkError::ConnectionClosed,
-                std::string("Failed to send data: ") + strerror(errno));
+                                     std::string("Failed to send data: ") + strerror(errno));
         }
         totalSent += sent;
-        retryCount = 0; // Reset retry count on successful send
+        retryCount = 0;  // Reset retry count on successful send
     }
 
     // Update stats atomically
     _bytesSent.fetch_add(FRAME_HEADER_SIZE + data.size(), std::memory_order_relaxed);
     _messagesSent.fetch_add(1, std::memory_order_relaxed);
     auto now2 = std::chrono::system_clock::now();
-    _lastActivityTime.store(
-        std::chrono::duration_cast<std::chrono::milliseconds>(now2.time_since_epoch()).count(),
-        std::memory_order_release
-    );
+    _lastActivityTime.store(std::chrono::duration_cast<std::chrono::milliseconds>(now2.time_since_epoch()).count(),
+                            std::memory_order_release);
 
     return Result<void>::ok();
 }
 
 void UnixSocketConnection::receiveLoop() {
     std::vector<uint8_t> buffer(65536);
+    std::array<uint8_t, FRAME_HEADER_SIZE> header{};
+    size_t headerBytesRead = 0;
     std::vector<uint8_t> messageBuffer;
     uint32_t expectedLength = 0;
     bool readingHeader = true;
@@ -450,32 +595,24 @@ void UnixSocketConnection::receiveLoop() {
             auto now3 = std::chrono::system_clock::now();
             _lastActivityTime.store(
                 std::chrono::duration_cast<std::chrono::milliseconds>(now3.time_since_epoch()).count(),
-                std::memory_order_release
-            );
+                std::memory_order_release);
         }
 
         // Process received data
         size_t offset = 0;
         while (offset < static_cast<size_t>(received)) {
             if (readingHeader) {
-                // Read frame header
-                if (messageBuffer.size() > FRAME_HEADER_SIZE) {
-                    _state = ConnectionState::Failed;
-                    onStateChanged(ConnectionState::Failed);
-                    return;
-                }
-                size_t needed = FRAME_HEADER_SIZE - messageBuffer.size();
+                size_t needed = FRAME_HEADER_SIZE - headerBytesRead;
                 size_t available = received - offset;
                 size_t toCopy = std::min(needed, available);
 
-                messageBuffer.insert(messageBuffer.end(),
-                                   buffer.begin() + offset,
-                                   buffer.begin() + offset + toCopy);
+                memcpy(header.data() + headerBytesRead, buffer.data() + offset, toCopy);
+                headerBytesRead += toCopy;
                 offset += toCopy;
 
-                if (messageBuffer.size() == FRAME_HEADER_SIZE) {
+                if (headerBytesRead == FRAME_HEADER_SIZE) {
                     uint32_t lengthBE;
-                    memcpy(&lengthBE, messageBuffer.data(), sizeof(lengthBE));
+                    memcpy(&lengthBE, header.data(), sizeof(lengthBE));
                     expectedLength = ntohl(lengthBE);
 
                     if (expectedLength > _maxMessageSize) {
@@ -485,7 +622,7 @@ void UnixSocketConnection::receiveLoop() {
                         return;
                     }
 
-                    messageBuffer.clear();
+                    headerBytesRead = 0;
                     readingHeader = false;
                 }
             } else {
@@ -494,15 +631,17 @@ void UnixSocketConnection::receiveLoop() {
                 size_t available = received - offset;
                 size_t toCopy = std::min(needed, available);
 
-                messageBuffer.insert(messageBuffer.end(),
-                                   buffer.begin() + offset,
-                                   buffer.begin() + offset + toCopy);
+                if (messageBuffer.empty()) {
+                    messageBuffer.reserve(expectedLength);
+                }
+
+                messageBuffer.insert(messageBuffer.end(), buffer.begin() + offset, buffer.begin() + offset + toCopy);
                 offset += toCopy;
 
                 if (messageBuffer.size() == expectedLength) {
                     // Complete message received
                     _messagesReceived.fetch_add(1, std::memory_order_relaxed);
-                    onMessageReceived(messageBuffer);
+                    onMessageReceived(std::move(messageBuffer));
 
                     messageBuffer.clear();
                     readingHeader = true;
@@ -531,6 +670,22 @@ ConnectionStats UnixSocketConnection::getStats() const {
     return stats;
 }
 
-} // namespace EntropyEngine::Networking
+std::optional<PeerProcess> UnixSocketConnection::getPeerProcess() const {
+#if defined(__linux__)
+    return _peerProcess;
+#else
+#if defined(__APPLE__)
+    // macOS: getsockopt(SOL_LOCAL, LOCAL_PEERPID) on the accepted socket, then proc_pidpath().
+    static std::once_flag warnOnce;
+    std::call_once(warnOnce, [] {
+        ENTROPY_LOG_WARNING(
+            "UnixSocketConnection: peer process lookup is not implemented on macOS; system app claims fail closed");
+    });
+#endif
+    return std::nullopt;
+#endif
+}
 
-#endif // defined(__unix__) || defined(__APPLE__)
+}  // namespace EntropyEngine::Networking
+
+#endif  // defined(__unix__) || defined(__APPLE__)

@@ -9,7 +9,6 @@
     "openssl",
     "zstd",
     "gtest",
-    "tinyxml2",
     "llhttp",
     "cpp-httplib",
     "glm",

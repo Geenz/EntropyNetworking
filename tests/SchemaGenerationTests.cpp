@@ -7,37 +7,14 @@
  * This file is part of the Entropy Networking project.
  */
 
-#include <gtest/gtest.h>
-#include "../src/Networking/Core/SchemaGeneration.h"
-#include <TypeSystem/Reflection.h>
 #include <Logging/Logger.h>
+#include <gtest/gtest.h>
+
+#include "../src/Networking/Core/SchemaGeneration.h"
+#include "SchemaGenerationTestTypes.h"
+#include "generated/schema_generation_tests.reflect.h"
 
 using namespace EntropyEngine::Networking;
-using namespace EntropyEngine::Core::TypeSystem;
-
-/**
- * @brief Test component using EntropyCore reflection
- */
-struct TestTransform {
-    ENTROPY_REGISTER_TYPE(TestTransform);
-
-    ENTROPY_FIELD(Vec3, position) = {0.0f, 0.0f, 0.0f};
-    ENTROPY_FIELD(Quat, rotation) = {0.0f, 0.0f, 0.0f, 1.0f};
-    ENTROPY_FIELD(Vec3, scale) = {1.0f, 1.0f, 1.0f};
-};
-
-/**
- * @brief Test component with various property types
- */
-struct TestComponent {
-    ENTROPY_REGISTER_TYPE(TestComponent);
-
-    ENTROPY_FIELD(int32_t, id) = 0;
-    ENTROPY_FIELD(float, value) = 0.0f;
-    ENTROPY_FIELD(bool, enabled) = true;
-    ENTROPY_FIELD(std::string, name) = "";
-    ENTROPY_FIELD(Vec2, position2d) = {0.0f, 0.0f};
-};
 
 /**
  * NOTE: Enum testing is demonstrated in examples/schema_generation.cpp
@@ -50,7 +27,7 @@ struct TestComponent {
 TEST(SchemaGenerationTests, GenerateSchema_BasicTransform) {
     ENTROPY_LOG_INFO("Testing basic Transform schema generation");
 
-    auto result = generateComponentSchema<TestTransform>("TestApp", 1, true);
+    auto result = generateComponentSchema(SchemaTestTransformReflectedType, "TestApp", 1, true);
 
     if (!result.success()) {
         ENTROPY_LOG_ERROR("Failed to generate TestTransform schema: " + result.errorMessage);
@@ -79,7 +56,7 @@ TEST(SchemaGenerationTests, GenerateSchema_BasicTransform) {
 }
 
 TEST(SchemaGenerationTests, GenerateSchema_VariousTypes) {
-    auto result = generateComponentSchema<TestComponent>("TestApp", 1, false);
+    auto result = generateComponentSchema(SchemaTestComponentReflectedType, "TestApp", 1, false);
 
     ASSERT_TRUE(result.success()) << result.errorMessage;
 
@@ -96,7 +73,7 @@ TEST(SchemaGenerationTests, GenerateSchema_VariousTypes) {
 }
 
 TEST(SchemaGenerationTests, GenerateSchema_Offsets) {
-    auto result = generateComponentSchema<TestTransform>("TestApp", 1, true);
+    auto result = generateComponentSchema(SchemaTestTransformReflectedType, "TestApp", 1, true);
 
     ASSERT_TRUE(result.success());
 
@@ -105,13 +82,13 @@ TEST(SchemaGenerationTests, GenerateSchema_Offsets) {
     // Verify offsets are correctly extracted from reflection
     for (const auto& prop : schema.properties) {
         // Offsets should be valid (0 or positive)
-        EXPECT_GE(prop.offset, 0u);                        // Should be valid offset
-        EXPECT_GT(prop.size, 0u);                          // Should have non-zero size
+        EXPECT_GE(prop.offset, 0u);  // Should be valid offset
+        EXPECT_GT(prop.size, 0u);    // Should have non-zero size
     }
 }
 
 TEST(SchemaGenerationTests, GenerateSchema_Sizes) {
-    auto result = generateComponentSchema<TestTransform>("TestApp", 1, true);
+    auto result = generateComponentSchema(SchemaTestTransformReflectedType, "TestApp", 1, true);
 
     ASSERT_TRUE(result.success());
 
@@ -128,8 +105,8 @@ TEST(SchemaGenerationTests, GenerateSchema_Sizes) {
 }
 
 TEST(SchemaGenerationTests, GenerateSchema_DeterministicHash) {
-    auto result1 = generateComponentSchema<TestTransform>("TestApp", 1, true);
-    auto result2 = generateComponentSchema<TestTransform>("TestApp", 1, true);
+    auto result1 = generateComponentSchema(SchemaTestTransformReflectedType, "TestApp", 1, true);
+    auto result2 = generateComponentSchema(SchemaTestTransformReflectedType, "TestApp", 1, true);
 
     ASSERT_TRUE(result1.success());
     ASSERT_TRUE(result2.success());
@@ -140,8 +117,8 @@ TEST(SchemaGenerationTests, GenerateSchema_DeterministicHash) {
 }
 
 TEST(SchemaGenerationTests, GenerateSchema_DifferentVersionsDifferentHash) {
-    auto result1 = generateComponentSchema<TestTransform>("TestApp", 1, true);
-    auto result2 = generateComponentSchema<TestTransform>("TestApp", 2, true);
+    auto result1 = generateComponentSchema(SchemaTestTransformReflectedType, "TestApp", 1, true);
+    auto result2 = generateComponentSchema(SchemaTestTransformReflectedType, "TestApp", 2, true);
 
     ASSERT_TRUE(result1.success());
     ASSERT_TRUE(result2.success());
@@ -180,32 +157,41 @@ TEST(SchemaGenerationTests, TypeMapping_ArrayTypes) {
 }
 
 TEST(SchemaGenerationTests, RuntimeMapping_FundamentalTypes) {
-    // Verify runtime TypeID mapping works
-    EXPECT_EQ(mapTypeIdToPropertyType(createTypeId<int32_t>()), PropertyType::Int32);
-    EXPECT_EQ(mapTypeIdToPropertyType(createTypeId<float>()), PropertyType::Float32);
-    EXPECT_EQ(mapTypeIdToPropertyType(createTypeId<bool>()), PropertyType::Bool);
-    EXPECT_EQ(mapTypeIdToPropertyType(createTypeId<std::string>()), PropertyType::String);
+    // Verify runtime type spelling mapping works
+    EXPECT_EQ(mapReflectedTypeToPropertyType("int32_t"), PropertyType::Int32);
+    EXPECT_EQ(mapReflectedTypeToPropertyType("float"), PropertyType::Float32);
+    EXPECT_EQ(mapReflectedTypeToPropertyType("bool"), PropertyType::Bool);
+    EXPECT_EQ(mapReflectedTypeToPropertyType("std::string"), PropertyType::String);
 }
 
 TEST(SchemaGenerationTests, RuntimeMapping_VectorTypes) {
-    // Verify runtime TypeID mapping for vectors
-    EXPECT_EQ(mapTypeIdToPropertyType(createTypeId<Vec3>()), PropertyType::Vec3);
-    EXPECT_EQ(mapTypeIdToPropertyType(createTypeId<Quat>()), PropertyType::Quat);
+    // Verify runtime type spelling mapping for vectors
+    EXPECT_EQ(mapReflectedTypeToPropertyType("EntropyEngine::Networking::Vec3"), PropertyType::Vec3);
+    EXPECT_EQ(mapReflectedTypeToPropertyType("EntropyEngine::Networking::Quat"), PropertyType::Quat);
 }
 
 TEST(SchemaGenerationTests, RuntimeMapping_UnknownType) {
-    // Create a TypeID for an unmapped type
-    struct UnmappedType {};
-    auto result = mapTypeIdToPropertyType(createTypeId<UnmappedType>());
+    // A spelling no mapping covers
+    auto result = mapReflectedTypeToPropertyType("UnmappedType");
 
     EXPECT_FALSE(result.has_value());
 }
 
 TEST(SchemaGenerationTests, FieldSizeMapping) {
-    // Verify field sizes are correct
-    EXPECT_EQ(getFieldSize(createTypeId<int32_t>()), sizeof(int32_t));
-    EXPECT_EQ(getFieldSize(createTypeId<float>()), sizeof(float));
-    EXPECT_EQ(getFieldSize(createTypeId<Vec3>()), sizeof(Vec3));
-    EXPECT_EQ(getFieldSize(createTypeId<Quat>()), sizeof(Quat));
-    EXPECT_EQ(getFieldSize(createTypeId<std::string>()), sizeof(std::string));
+    // Verify the table's field sizes are correct
+    ASSERT_EQ(SchemaTestTransformReflectedType.fieldCount, 3u);
+    ASSERT_EQ(SchemaTestComponentReflectedType.fieldCount, 5u);
+
+    EXPECT_EQ(SchemaTestComponentReflectedType.fields[0].size, sizeof(int32_t));
+    EXPECT_EQ(SchemaTestComponentReflectedType.fields[1].size, sizeof(float));
+    EXPECT_EQ(SchemaTestTransformReflectedType.fields[0].size, sizeof(Vec3));
+    EXPECT_EQ(SchemaTestTransformReflectedType.fields[1].size, sizeof(Quat));
+    EXPECT_EQ(SchemaTestComponentReflectedType.fields[3].size, sizeof(std::string));
+}
+
+TEST(SchemaGenerationTests, GenerateSchema_BitFieldRejected) {
+    auto result = generateComponentSchema(SchemaTestBitFieldsReflectedType, "TestApp", 1, true);
+
+    EXPECT_FALSE(result.success());
+    EXPECT_NE(result.errorMessage.find("bit-field"), std::string::npos);
 }

@@ -8,8 +8,9 @@
  */
 
 #include "UnixSocketServer.h"
-#include "UnixSocketConnection.h"
+
 #include "ConnectionManager.h"
+#include "UnixSocketConnection.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -19,31 +20,27 @@
 #endif
 
 #if defined(__unix__) || defined(__APPLE__)
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <unistd.h>
+#include <Logging/Logger.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <cstring>
-#include <cstddef>
-#include <cerrno>
+#include <sys/socket.h>
 #include <sys/stat.h>
-#include <Logging/Logger.h>
+#include <sys/un.h>
+#include <unistd.h>
 
-namespace EntropyEngine::Networking {
+#include <cerrno>
+#include <cstddef>
+#include <cstring>
+#include <filesystem>
+
+namespace EntropyEngine::Networking
+{
 
 UnixSocketServer::UnixSocketServer(ConnectionManager* connMgr, std::string socketPath)
-    : _connMgr(connMgr)
-    , _socketPath(std::move(socketPath))
-{
-}
+    : _connMgr(connMgr), _socketPath(std::move(socketPath)) {}
 
 UnixSocketServer::UnixSocketServer(ConnectionManager* connMgr, std::string socketPath, LocalServerConfig config)
-    : _connMgr(connMgr)
-    , _socketPath(std::move(socketPath))
-    , _config(std::move(config))
-{
-}
+    : _connMgr(connMgr), _socketPath(std::move(socketPath)), _config(std::move(config)) {}
 
 UnixSocketServer::~UnixSocketServer() {
     close();
@@ -55,7 +52,24 @@ Result<void> UnixSocketServer::listen() {
     }
 
     // Remove existing socket file if present (configurable)
-    if (_config.unlinkOnStart) {
+    if (_config.ownerOnly) {
+        const std::filesystem::path path(_socketPath);
+        const auto parent = path.parent_path();
+        _ownerSocketName = path.filename().string();
+        if (parent.empty() || _ownerSocketName.empty()) {
+            return Result<void>::err(NetworkError::InvalidParameter, "Owner-only socket needs a private parent directory");
+        }
+        _ownerDirectory = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat directoryInfo{};
+        if (_ownerDirectory < 0 || ::fstat(_ownerDirectory, &directoryInfo) != 0 ||
+            directoryInfo.st_uid != ::geteuid() || (directoryInfo.st_mode & 0077) != 0) {
+            if (_ownerDirectory >= 0) {
+                ::close(_ownerDirectory);
+                _ownerDirectory = -1;
+            }
+            return Result<void>::err(NetworkError::ConnectionClosed, "Owner-only socket directory is not private");
+        }
+    } else if (_config.unlinkOnStart) {
         ::unlink(_socketPath.c_str());
     }
 
@@ -67,9 +81,13 @@ Result<void> UnixSocketServer::listen() {
 #endif
 
     if (_serverSocket < 0) {
+        if (_ownerDirectory >= 0) {
+            ::close(_ownerDirectory);
+            _ownerDirectory = -1;
+        }
         ENTROPY_LOG_ERROR(std::string("Failed to create server socket: ") + strerror(errno));
         return Result<void>::err(NetworkError::ConnectionClosed,
-            std::string("Failed to create server socket: ") + strerror(errno));
+                                 std::string("Failed to create server socket: ") + strerror(errno));
     }
 
 #if !defined(SOCK_NONBLOCK) || !defined(SOCK_CLOEXEC)
@@ -87,15 +105,17 @@ Result<void> UnixSocketServer::listen() {
     if (_socketPath.size() >= sizeof(addr.sun_path)) {
         ::close(_serverSocket);
         _serverSocket = -1;
+        if (_ownerDirectory >= 0) {
+            ::close(_ownerDirectory);
+            _ownerDirectory = -1;
+        }
         return Result<void>::err(NetworkError::InvalidParameter, "Socket path too long");
     }
 
     std::strncpy(addr.sun_path, _socketPath.c_str(), sizeof(addr.sun_path) - 1);
 
     // Use BSD-portable sockaddr length
-    socklen_t addrlen = static_cast<socklen_t>(
-        offsetof(sockaddr_un, sun_path) + std::strlen(addr.sun_path)
-    );
+    socklen_t addrlen = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + std::strlen(addr.sun_path));
 
     // Bind
     if (::bind(_serverSocket, reinterpret_cast<sockaddr*>(&addr), addrlen) < 0) {
@@ -103,11 +123,32 @@ Result<void> UnixSocketServer::listen() {
         ENTROPY_LOG_ERROR(error);
         ::close(_serverSocket);
         _serverSocket = -1;
+        if (_ownerDirectory >= 0) {
+            ::close(_ownerDirectory);
+            _ownerDirectory = -1;
+        }
         return Result<void>::err(NetworkError::ConnectionClosed, error);
     }
 
+    if (_config.ownerOnly) {
+        struct stat socketInfo{};
+        if (::fstatat(_ownerDirectory, _ownerSocketName.c_str(), &socketInfo, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISSOCK(socketInfo.st_mode) || socketInfo.st_uid != ::geteuid() ||
+            ::fchmodat(_ownerDirectory, _ownerSocketName.c_str(), 0600, 0) != 0 ||
+            ::fstatat(_ownerDirectory, _ownerSocketName.c_str(), &socketInfo, AT_SYMLINK_NOFOLLOW) != 0 ||
+            (socketInfo.st_mode & 0777) != 0600) {
+            ::close(_serverSocket);
+            _serverSocket = -1;
+            ::close(_ownerDirectory);
+            _ownerDirectory = -1;
+            return Result<void>::err(NetworkError::ConnectionClosed, "Cannot secure owner-only socket");
+        }
+        _ownerSocketDevice = static_cast<uint64_t>(socketInfo.st_dev);
+        _ownerSocketInode = static_cast<uint64_t>(socketInfo.st_ino);
+    }
+
     // Optionally set permissions on the socket file
-    if (_config.chmodMode >= 0) {
+    if (!_config.ownerOnly && _config.chmodMode >= 0) {
         ::chmod(_socketPath.c_str(), static_cast<mode_t>(_config.chmodMode));
     }
 
@@ -117,7 +158,18 @@ Result<void> UnixSocketServer::listen() {
         ENTROPY_LOG_ERROR(error);
         ::close(_serverSocket);
         _serverSocket = -1;
-        ::unlink(_socketPath.c_str());
+        if (_config.ownerOnly) {
+            struct stat socketInfo{};
+            if (::fstatat(_ownerDirectory, _ownerSocketName.c_str(), &socketInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+                static_cast<uint64_t>(socketInfo.st_dev) == _ownerSocketDevice &&
+                static_cast<uint64_t>(socketInfo.st_ino) == _ownerSocketInode) {
+                ::unlinkat(_ownerDirectory, _ownerSocketName.c_str(), 0);
+            }
+            ::close(_ownerDirectory);
+            _ownerDirectory = -1;
+        } else {
+            ::unlink(_socketPath.c_str());
+        }
         return Result<void>::err(NetworkError::ConnectionClosed, error);
     }
 
@@ -142,6 +194,23 @@ ConnectionHandle UnixSocketServer::accept() {
             int clientSocket = ::accept(_serverSocket, nullptr, nullptr);
 
             if (clientSocket >= 0) {
+                if (_config.ownerOnly) {
+                    bool sameUser = false;
+#if defined(__linux__)
+                    struct ucred credentials{};
+                    socklen_t length = sizeof(credentials);
+                    sameUser = ::getsockopt(clientSocket, SOL_SOCKET, SO_PEERCRED, &credentials, &length) == 0 &&
+                               length == sizeof(credentials) && credentials.uid == ::geteuid();
+#elif defined(__APPLE__)
+                    uid_t userId = 0;
+                    gid_t groupId = 0;
+                    sameUser = ::getpeereid(clientSocket, &userId, &groupId) == 0 && userId == ::geteuid();
+#endif
+                    if (!sameUser) {
+                        ::close(clientSocket);
+                        continue;
+                    }
+                }
                 // Successfully accepted - wrap in backend and adopt
                 ENTROPY_LOG_INFO("Accepted Unix local connection");
                 auto backend = std::make_unique<UnixSocketConnection>(clientSocket, "accepted");
@@ -195,39 +264,46 @@ Result<void> UnixSocketServer::close() {
         ::close(_serverSocket);
     }
 
-    ::unlink(_socketPath.c_str());
+    if (_config.ownerOnly) {
+        struct stat socketInfo{};
+        if (_ownerDirectory >= 0 &&
+            ::fstatat(_ownerDirectory, _ownerSocketName.c_str(), &socketInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+            static_cast<uint64_t>(socketInfo.st_dev) == _ownerSocketDevice &&
+            static_cast<uint64_t>(socketInfo.st_ino) == _ownerSocketInode) {
+            ::unlinkat(_ownerDirectory, _ownerSocketName.c_str(), 0);
+        }
+        if (_ownerDirectory >= 0) {
+            ::close(_ownerDirectory);
+            _ownerDirectory = -1;
+        }
+    } else {
+        ::unlink(_socketPath.c_str());
+    }
     ENTROPY_LOG_INFO(std::string("Unix socket server closed: ") + _socketPath);
 
     return Result<void>::ok();
 }
 
 uint64_t UnixSocketServer::classHash() const noexcept {
-    static const uint64_t hash = static_cast<uint64_t>(
-        Core::TypeSystem::createTypeId<UnixSocketServer>().id
-    );
+    static const uint64_t hash = static_cast<uint64_t>(Core::TypeSystem::createTypeId<UnixSocketServer>().id);
     return hash;
 }
 
 std::string UnixSocketServer::toString() const {
-    return std::string(className()) + "@" +
-           std::to_string(reinterpret_cast<uintptr_t>(this)) +
-           "(path=" + _socketPath +
+    return std::string(className()) + "@" + std::to_string(reinterpret_cast<uintptr_t>(this)) + "(path=" + _socketPath +
            ", listening=" + (isListening() ? "true" : "false") + ")";
 }
 
 // Factory function implementation
-std::unique_ptr<LocalServer> createLocalServer(
-    ConnectionManager* connMgr,
-    const std::string& endpoint
-) {
+std::unique_ptr<LocalServer> createLocalServer(ConnectionManager* connMgr, const std::string& endpoint) {
 #if defined(__APPLE__)
-    #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_WATCH || TARGET_OS_VISION
-        // iOS family - use XPC (Unix sockets unavailable)
-        return std::make_unique<XPCServer>(connMgr, endpoint);
-    #else
-        // macOS - use Unix sockets
-        return std::make_unique<UnixSocketServer>(connMgr, endpoint);
-    #endif
+#if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_WATCH || TARGET_OS_VISION
+    // iOS family - use XPC (Unix sockets unavailable)
+    return std::make_unique<XPCServer>(connMgr, endpoint);
+#else
+    // macOS - use Unix sockets
+    return std::make_unique<UnixSocketServer>(connMgr, endpoint);
+#endif
 #elif defined(__unix__) || defined(__linux__) || defined(__ANDROID__)
     // Linux/Android - use Unix sockets
     return std::make_unique<UnixSocketServer>(connMgr, endpoint);
@@ -238,20 +314,19 @@ std::unique_ptr<LocalServer> createLocalServer(
 #endif
 }
 
-std::unique_ptr<LocalServer> createLocalServer(
-    ConnectionManager* connMgr,
-    const std::string& endpoint,
-    const LocalServerConfig& config
-) {
+std::unique_ptr<LocalServer> createLocalServer(ConnectionManager* connMgr, const std::string& endpoint,
+                                               const LocalServerConfig& config) {
 #if defined(__APPLE__)
-    #if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_WATCH || TARGET_OS_VISION
-        // iOS family - XPC server does not currently consume LocalServerConfig; ignore config
-        (void)config;
-        return std::make_unique<XPCServer>(connMgr, endpoint);
-    #else
-        // macOS - use Unix sockets with config
-        return std::make_unique<UnixSocketServer>(connMgr, endpoint, config);
-    #endif
+#if TARGET_OS_IOS || TARGET_OS_TV || TARGET_OS_WATCH || TARGET_OS_VISION
+    // iOS family - XPC server does not currently consume LocalServerConfig; ignore config
+    if (config.ownerOnly) {
+        throw std::runtime_error("Owner-only XPC server is not implemented");
+    }
+    return std::make_unique<XPCServer>(connMgr, endpoint);
+#else
+    // macOS - use Unix sockets with config
+    return std::make_unique<UnixSocketServer>(connMgr, endpoint, config);
+#endif
 #elif defined(__unix__) || defined(__linux__) || defined(__ANDROID__)
     // Linux/Android - use Unix sockets with config
     return std::make_unique<UnixSocketServer>(connMgr, endpoint, config);
@@ -264,6 +339,6 @@ std::unique_ptr<LocalServer> createLocalServer(
 #endif
 }
 
-} // namespace EntropyEngine::Networking
+}  // namespace EntropyEngine::Networking
 
-#endif // defined(__unix__) || defined(__APPLE__)
+#endif  // defined(__unix__) || defined(__APPLE__)

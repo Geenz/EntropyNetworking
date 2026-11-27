@@ -8,10 +8,13 @@
  */
 
 #include "ConnectionHandle.h"
-#include "ConnectionManager.h"
+
 #include <format>
 
-namespace EntropyEngine::Networking {
+#include "ConnectionManager.h"
+
+namespace EntropyEngine::Networking
+{
 
 ConnectionManager* ConnectionHandle::manager() const {
     return static_cast<ConnectionManager*>(const_cast<void*>(handleOwner()));
@@ -89,13 +92,22 @@ ConnectionType ConnectionHandle::getType() const {
     return mgr->getConnectionType(*this);
 }
 
+std::optional<PeerProcess> ConnectionHandle::getPeerProcess() const {
+    auto* mgr = manager();
+    if (!mgr) {
+        return std::nullopt;
+    }
+
+    return mgr->getPeerProcess(*this);
+}
+
 bool ConnectionHandle::valid() const {
     auto* mgr = manager();
     if (!mgr) return false;
     return mgr->isValidHandle(*this);
 }
 
-void ConnectionHandle::setMessageCallback(std::function<void(const std::vector<uint8_t>&)> callback) noexcept {
+void ConnectionHandle::setMessageCallback(std::function<void(std::vector<uint8_t>)> callback) noexcept {
     auto* mgr = manager();
     if (mgr) {
         mgr->setMessageCallback(*this, std::move(callback));
@@ -110,9 +122,7 @@ void ConnectionHandle::setStateCallback(std::function<void(ConnectionState)> cal
 }
 
 uint64_t ConnectionHandle::classHash() const noexcept {
-    static const uint64_t hash = static_cast<uint64_t>(
-        Core::TypeSystem::createTypeId<ConnectionHandle>().id
-    );
+    static const uint64_t hash = static_cast<uint64_t>(Core::TypeSystem::createTypeId<ConnectionHandle>().id);
     return hash;
 }
 
@@ -120,12 +130,8 @@ std::string ConnectionHandle::toString() const {
     if (!hasHandle()) {
         return std::format("{}@{}(invalid)", className(), static_cast<const void*>(this));
     }
-    return std::format("{}@{}(owner={}, idx={}, gen={})",
-                       className(),
-                       static_cast<const void*>(this),
-                       handleOwner(),
-                       handleIndex(),
-                       handleGeneration());
+    return std::format("{}@{}(owner={}, idx={}, gen={})", className(), static_cast<const void*>(this), handleOwner(),
+                       handleIndex(), handleGeneration());
 }
 
-} // namespace EntropyEngine::Networking
+}  // namespace EntropyEngine::Networking

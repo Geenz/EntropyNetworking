@@ -15,12 +15,17 @@
  * Run canvas_server first, then run this client.
  */
 
-#include "../src/Networking/Transport/ConnectionManager.h"
-#include "../src/Networking/Session/SessionManager.h"
 #include <EntropyCore.h>
-#include <thread>
-#include <chrono>
+
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include "../src/Networking/Session/SessionManager.h"
+#include "../src/Networking/Transport/ConnectionManager.h"
 
 using namespace std;
 using namespace EntropyEngine;
@@ -62,7 +67,9 @@ int main() {
 
         // Set up protocol callbacks
         // Handshake callback - server will call this after connection is established
-        sessMgr.setHandshakeCallback(session, [&](const string& clientType, const string& clientId) {
+        sessMgr.setHandshakeCallback(session, [&](const string& clientType, const string& clientId,
+                                                  const std::vector<uint8_t>&, const std::vector<uint8_t>&,
+                                                  const string&) {
             ENTROPY_LOG_INFO("\n>>> Handshake complete!");
             ENTROPY_LOG_INFO("    Connected to server");
             ENTROPY_LOG_INFO("    Waiting for schema advertisements...");
@@ -70,13 +77,17 @@ int main() {
         });
 
         // Entity created callback - receive canvas objects from server
-        sessMgr.setEntityCreatedCallback(session,
-            [&entitiesReceived](uint64_t entityId, const string& appId, const string& typeName, uint64_t parentId) {
+        sessMgr.setEntityCreatedCallback(
+            session, [&entitiesReceived](
+                         uint64_t entityId, const string& appId, const string& typeName, uint64_t parentId,
+                         const std::vector<EntropyEngine::Networking::NetworkSession::ComponentGroupData>& components,
+                         uint64_t /*targetSceneId*/, const string& /*entityName*/, const string&) {
                 ENTROPY_LOG_INFO("\n>>> Received Entity Created:");
                 ENTROPY_LOG_INFO(std::format("    Entity ID: {}", entityId));
                 ENTROPY_LOG_INFO(std::format("    App ID: {}", appId));
                 ENTROPY_LOG_INFO(std::format("    Type: {}", typeName));
                 ENTROPY_LOG_INFO(std::format("    Parent: {}", parentId));
+                ENTROPY_LOG_INFO(std::format("    Components: {}", components.size()));
                 entitiesReceived++;
             });
 
@@ -84,6 +95,13 @@ int main() {
         sessMgr.setErrorCallback(session, [](NetworkError error, const string& message) {
             ENTROPY_LOG_ERROR(std::format("Error: {}", message));
         });
+
+        auto startResult = sessMgr.startSession(session);
+
+        if (startResult.failed()) {
+            ENTROPY_LOG_ERROR(std::format("Failed to start session: {}", startResult.errorMessage));
+            return 1;
+        }
 
         // Step 4: Connect to server
         ENTROPY_LOG_INFO("[3] Initiating connection...");
@@ -110,6 +128,12 @@ int main() {
 
         // Step 5: Initiate handshake with retry logic
         // WebRTC channels may drop early messages, so we retry if needed
+        std::random_device randomDevice;
+        std::vector<uint8_t> launchId(16);
+        for (auto& launchByte : launchId) {
+            launchByte = static_cast<uint8_t>(randomDevice());
+        }
+
         const int maxRetries = 3;
         bool handshakeSuccess = false;
 
@@ -119,7 +143,7 @@ int main() {
             }
 
             handshakeComplete = false;  // Reset flag
-            auto handshakeResult = session.performHandshake("EntropyCanvasClient", "client-001");
+            auto handshakeResult = session.performHandshake("EntropyCanvasClient", "client-001", launchId);
             if (handshakeResult.failed()) {
                 ENTROPY_LOG_ERROR(std::format("Failed to perform handshake: {}", handshakeResult.errorMessage));
                 return 1;
