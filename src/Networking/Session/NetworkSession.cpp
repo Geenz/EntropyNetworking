@@ -33,7 +33,6 @@ namespace EntropyEngine::Networking
 namespace
 {
 constexpr size_t kInstanceTokenSize = 32;
-constexpr uint32_t CONTRACT_PROTOCOL_VERSION = 2;
 constexpr size_t MAX_CONTRACT_EXCHANGE_SIZE = 1024 * 1024 + 4096;
 constexpr size_t MAX_CONTRACT_FRAME_SIZE = MAX_CONTRACT_EXCHANGE_SIZE + 64 * 1024;
 static_assert(MAX_CONTRACT_FRAME_SIZE <= DEFAULT_WEBRTC_MAX_MESSAGE_SIZE);
@@ -198,6 +197,11 @@ bool validContractCommand(NetworkSession::ContractCommandKind kind, NetworkSessi
         case Kind::Invoke:
             return status == Status::Pending && validPayload && completeOrigin &&
                    (callerPublisher.empty() || validContractDigest(callerPublisher));
+        case Kind::Cancel:
+            return visitor && status == Status::Pending && payloadSize == 0 && completeOrigin;
+        case Kind::CancelAck:
+            return visitor && (status == Status::Canceled || status == Status::AlreadyDispatched) &&
+                   payloadSize == 0 && completeOrigin;
         case Kind::Reply:
             if (status == Status::InputPermissionRequired) {
                 return visitor && emptyOrigin && callerPublisher.empty() && payloadSize == 0;
@@ -1184,7 +1188,7 @@ Result<void> NetworkSession::performHandshake(const std::string& clientType, con
         }
 
         if (_contractHandshakePhase.load() != ContractHandshakePhase::Idle ||
-            (contract && (_handshakeRequested || _legacyHandshakeReceived || _handshakeComplete))) {
+            (contract && (_handshakeRequested || _ordinaryHandshakeReceived || _handshakeComplete))) {
             return Result<void>::err(NetworkError::HandshakeFailed, "A handshake has already started on this session");
         }
 
@@ -1253,7 +1257,6 @@ Result<void> NetworkSession::sendHandshakeRequest(const std::string& clientType,
             handshake.setManifest(manifest);
             handshake.setLaunchId(kj::arrayPtr(launchId.data(), launchId.size()));
             if (!contractExchange.empty()) {
-                handshake.setProtocolVersion(CONTRACT_PROTOCOL_VERSION);
                 handshake.setContractExchange(kj::arrayPtr(contractExchange.data(), contractExchange.size()));
             }
             if (contractCodec || !_coreDescriptorDigest.empty()) {
@@ -2242,6 +2245,12 @@ bool NetworkSession::allowsContractCommand(ContractCommandActor actor, ContractC
                                           ContractCommandStatus status, bool sending) const {
     const auto phase = _contractHandshakePhase.load();
     const bool fromServer = _pairedPortalServerSide.load() == sending;
+    using Kind = ContractCommandKind;
+    if (kind == Kind::Cancel || kind == Kind::CancelAck) {
+        return actor == ContractCommandActor::Visitor && phase == ContractHandshakePhase::CanvasVisit &&
+               ((kind == Kind::Cancel && !fromServer) || (kind == Kind::CancelAck && fromServer));
+    }
+
     if (status == ContractCommandStatus::InputPermissionRequired) {
         return actor == ContractCommandActor::Visitor && kind == ContractCommandKind::Reply &&
                phase == ContractHandshakePhase::PairedPortal && fromServer;
@@ -2256,7 +2265,6 @@ bool NetworkSession::allowsContractCommand(ContractCommandActor actor, ContractC
     }
 
     if (phase == ContractHandshakePhase::PairedPortal) {
-        using Kind = ContractCommandKind;
         return ((kind == Kind::Call || kind == Kind::GrantInput || kind == Kind::RevokeInput) && !fromServer) ||
                (kind == Kind::Reply && fromServer);
     }
@@ -2649,7 +2657,7 @@ Result<void> NetworkSession::sendVisitScenePublication(const VisitScenePublicati
     }
 }
 
-Result<void> NetworkSession::sendVisitRequest(uint64_t requestId, const std::string& venueId) {
+Result<void> NetworkSession::sendVisitRequest(uint64_t requestId, const std::string& venueId, bool leave) {
     if (_shuttingDown.load(std::memory_order_acquire) || _contractTransportClosed.load(std::memory_order_acquire) ||
         !isConnected()) {
         return Result<void>::err(NetworkError::ConnectionClosed, "Not connected");
@@ -2669,6 +2677,7 @@ Result<void> NetworkSession::sendVisitRequest(uint64_t requestId, const std::str
         auto frame = Protocol::PlatformMessage::init(builder).initPortalVisitRequest();
         frame.setRequestId(requestId);
         frame.setVenueId(venueId);
+        frame.setLeave(leave);
         const auto serialized = serialize(builder);
         if (serialized.failed()) {
             return Result<void>::err(serialized.error, serialized.errorMessage);
@@ -2681,7 +2690,7 @@ Result<void> NetworkSession::sendVisitRequest(uint64_t requestId, const std::str
 }
 
 Result<void> NetworkSession::sendVisitResult(uint64_t requestId, const std::string& venueId, bool accepted,
-                                            const std::string& detail) {
+                                            const std::string& detail, bool leave) {
     if (_shuttingDown.load(std::memory_order_acquire) || _contractTransportClosed.load(std::memory_order_acquire) ||
         !isConnected()) {
         return Result<void>::err(NetworkError::ConnectionClosed, "Not connected");
@@ -2703,6 +2712,7 @@ Result<void> NetworkSession::sendVisitResult(uint64_t requestId, const std::stri
         frame.setVenueId(venueId);
         frame.setAccepted(accepted);
         frame.setDetail(detail);
+        frame.setLeave(leave);
         const auto serialized = serialize(builder);
         if (serialized.failed()) {
             return Result<void>::err(serialized.error, serialized.errorMessage);
@@ -5595,7 +5605,7 @@ void NetworkSession::setHandshakeAdmissionCallback(HandshakeAdmissionCallback ca
 
 void NetworkSession::setPortalPairingRequired(bool required, bool onlyPairedPortal) {
     std::lock_guard<std::mutex> lock(_mutex);
-    if (!_shuttingDown.load() && !_handshakeRequested && !_legacyHandshakeReceived &&
+    if (!_shuttingDown.load() && !_handshakeRequested && !_ordinaryHandshakeReceived &&
         !_handshakeComplete.load() && _contractHandshakePhase.load() == ContractHandshakePhase::Idle) {
         _portalPairingRequired.store(required || onlyPairedPortal);
         _onlyPairedPortal.store(onlyPairedPortal);
@@ -6828,7 +6838,7 @@ void NetworkSession::handleContractHandshake(capnp::AnyStruct::Reader message, s
         std::lock_guard<std::mutex> lock(_mutex);
         phase = _contractHandshakePhase.load();
 
-        if (phase == ContractHandshakePhase::Idle && !_handshakeRequested && !_legacyHandshakeReceived &&
+        if (phase == ContractHandshakePhase::Idle && !_handshakeRequested && !_ordinaryHandshakeReceived &&
             !_handshakeComplete) {
             phase = ContractHandshakePhase::ServerHello;
             _contractHandshakePhase.store(phase);
@@ -6870,7 +6880,7 @@ void NetworkSession::handleContractHandshake(capnp::AnyStruct::Reader message, s
             return;
         }
 
-        if (handshake.getProtocolVersion() != CONTRACT_PROTOCOL_VERSION || exchange.size() == 0 ||
+        if (handshake.getProtocolVersion() != SESSION_PROTOCOL_VERSION || exchange.size() == 0 ||
             exchange.size() > MAX_CONTRACT_EXCHANGE_SIZE || !validContractText(clientType, MAX_CONTRACT_IDENTIFIER_SIZE) ||
             !validContractText(clientId, MAX_CONTRACT_IDENTIFIER_SIZE) ||
             !validContractText(manifest, MAX_CONTRACT_MANIFEST_SIZE) ||
@@ -7138,25 +7148,18 @@ Result<void> NetworkSession::sendContractHandshakeResponse(const std::vector<uin
         std::lock_guard<std::mutex> lock(_mutex);
         codec = _sessionProtocolCodec;
     }
-    if (codec) {
-        auto encoded = codec->encode(SessionProtocolKind::Reply, [&](capnp::AnyStruct::Builder body) {
-            writeResponse(body.as<Protocol::HandshakeResponse>());
-        });
-        if (encoded.failed()) {
-            return Result<void>::err(encoded.error, encoded.errorMessage);
-        }
-        return _connection->send(encoded.value);
+    if (!codec) {
+        return Result<void>::err(NetworkError::HandshakeFailed, "Contract handshake requires the session protocol");
     }
 
-    capnp::MallocMessageBuilder builder;
-    writeResponse(Protocol::PlatformMessage::init(builder).initHandshakeResponse());
-
-    const auto serialized = serialize(builder);
-    if (serialized.failed()) {
-        return Result<void>::err(serialized.error, serialized.errorMessage);
+    auto encoded = codec->encode(SessionProtocolKind::Reply, [&](capnp::AnyStruct::Builder body) {
+        writeResponse(body.as<Protocol::HandshakeResponse>());
+    });
+    if (encoded.failed()) {
+        return Result<void>::err(encoded.error, encoded.errorMessage);
     }
 
-    return _connection->send(serialized.value);
+    return _connection->send(encoded.value);
 }
 
 void NetworkSession::failContractHandshake(bool serverSide, const std::string& reason, NetworkError error) {
@@ -7184,6 +7187,7 @@ void NetworkSession::failContractHandshake(bool serverSide, const std::string& r
         const auto sent = sendContractHandshakeResponse({}, false, refusal, retryableCapacity);
         if (sent.failed()) {
             ENTROPY_LOG_WARNING_CAT("NetworkSession", std::format("Could not send handshake refusal: {}", sent.errorMessage));
+            disconnect();
         }
 
         return;
@@ -7440,10 +7444,23 @@ void NetworkSession::handleReceivedMessage(const std::shared_ptr<ReceiveFrame>& 
             }
         }
 
-        if (codec && phase != ContractHandshakePhase::Idle && phase != ContractHandshakePhase::PairedPortal &&
-            (kind == Protocol::PlatformMessage::HANDSHAKE || kind == Protocol::PlatformMessage::HANDSHAKE_RESPONSE ||
-             kind == Protocol::PlatformMessage::HEARTBEAT || kind == Protocol::PlatformMessage::HEARTBEAT_RESPONSE)) {
-            return;
+        if (phase != ContractHandshakePhase::Idle) {
+            if (kind == Protocol::PlatformMessage::HANDSHAKE) {
+                if (phase == ContractHandshakePhase::PairedPortal) {
+                    disconnect();
+                }
+
+                return;
+            }
+
+            if (kind == Protocol::PlatformMessage::HANDSHAKE_RESPONSE) {
+                return;
+            }
+
+            if (phase != ContractHandshakePhase::PairedPortal &&
+                (kind == Protocol::PlatformMessage::HEARTBEAT || kind == Protocol::PlatformMessage::HEARTBEAT_RESPONSE)) {
+                return;
+            }
         }
 
         const bool contractRelay = kind == Protocol::PlatformMessage::CONTRACT_RELAY_STREAM;
@@ -7640,7 +7657,7 @@ void NetworkSession::handleReceivedMessage(const std::shared_ptr<ReceiveFrame>& 
                 }
 
                 if (callback) {
-                    callback(frame.getRequestId(), std::string(venueId));
+                    callback(frame.getRequestId(), std::string(venueId), frame.getLeave());
                 }
 
                 break;
@@ -7666,7 +7683,8 @@ void NetworkSession::handleReceivedMessage(const std::shared_ptr<ReceiveFrame>& 
                 }
 
                 if (callback) {
-                    callback(frame.getRequestId(), std::string(venueId), frame.getAccepted(), std::string(detail));
+                    callback(frame.getRequestId(), std::string(venueId), frame.getAccepted(), std::string(detail),
+                             frame.getLeave());
                 }
 
                 break;
@@ -8325,33 +8343,30 @@ void NetworkSession::handleReceivedMessage(const std::shared_ptr<ReceiveFrame>& 
 
             case Protocol::PlatformMessage::HANDSHAKE:
             {
-                // Server-side handshake handling: automatically respond
-                _pairedPortalServerSide.store(true);
                 auto handshake = message.getHandshake();
-                if ((_portalPairingRequired.load() && std::string_view(handshake.getClientType().cStr()) == "portal") ||
-                    _contractHandshakePhase.load() == ContractHandshakePhase::PairedPortal) {
+                if (_portalPairingRequired.load() && std::string_view(handshake.getClientType().cStr()) == "portal") {
                     disconnect();
                     return;
                 }
+
                 const auto offeredVersion = handshake.getProtocolVersion();
-                bool contract = offeredVersion == CONTRACT_PROTOCOL_VERSION || handshake.hasContractExchange();
-                if (contract) {
+                if (handshake.hasContractExchange()) {
                     failContractHandshake(true, "Contract handshake requires the session protocol");
                     return;
                 }
+
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
-                    contract = contract || _contractHandshakePhase.load() != ContractHandshakePhase::Idle;
-                    if (!contract && offeredVersion == SESSION_PROTOCOL_VERSION) {
-                        _legacyHandshakeReceived = true;
+                    if (_contractHandshakePhase.load() != ContractHandshakePhase::Idle) {
+                        return;
+                    }
+
+                    if (offeredVersion == SESSION_PROTOCOL_VERSION) {
+                        _ordinaryHandshakeReceived = true;
                     }
                 }
 
-                if (contract) {
-                    handleContractHandshake(capnp::AnyStruct::Reader(handshake), wireBytes.size());
-                    break;
-                }
-
+                _pairedPortalServerSide.store(true);
                 const auto offeredDigest = handshake.getCoreDescriptorDigest();
                 const bool requestedCore = offeredDigest.size() != 0;
                 const bool matchedCore = requestedCore &&
@@ -8479,26 +8494,11 @@ void NetworkSession::handleReceivedMessage(const std::shared_ptr<ReceiveFrame>& 
             case Protocol::PlatformMessage::HANDSHAKE_RESPONSE:
             {
                 auto resp = message.getHandshakeResponse();
-                ContractHandshakePhase responsePhase;
-                bool requested;
                 {
                     std::lock_guard<std::mutex> lock(_mutex);
-                    responsePhase = _contractHandshakePhase.load();
-                    requested = _handshakeRequested;
-                }
-
-                if (responsePhase == ContractHandshakePhase::ServerHello || responsePhase == ContractHandshakePhase::ServerProof) {
-                    failContractHandshake(true, "Peer sent a handshake response during the server contract handshake");
-                    break;
-                }
-
-                if (responsePhase != ContractHandshakePhase::Idle) {
-                    handleContractHandshakeResponse(capnp::AnyStruct::Reader(resp), wireBytes.size());
-                    break;
-                }
-
-                if (!requested) {
-                    break;
+                    if (_contractHandshakePhase.load() != ContractHandshakePhase::Idle || !_handshakeRequested) {
+                        break;
+                    }
                 }
 
                 if (resp.hasContractExchange()) {

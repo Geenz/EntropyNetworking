@@ -359,8 +359,10 @@ public:
     [[nodiscard]] static bool isGazePermission(std::string_view appId, std::string_view permission);
 
     enum class ContractCommandActor { App, Visitor };
-    enum class ContractCommandKind { Call, Invoke, Reply, GrantInput, RevokeInput };
-    enum class ContractCommandStatus { Pending, Applied, Denied, Unavailable, Conflict, Throttled, InputPermissionRequired };
+    enum class ContractCommandKind { Call, Invoke, Reply, GrantInput, RevokeInput, Cancel, CancelAck };
+    enum class ContractCommandStatus {
+        Pending, Applied, Denied, Unavailable, Conflict, Throttled, InputPermissionRequired, Canceled, AlreadyDispatched
+    };
     struct ContractCommandFrame {
         ContractCommandKind kind = ContractCommandKind::Call;
         ContractCommandStatus status = ContractCommandStatus::Pending;
@@ -426,8 +428,8 @@ public:
     using PortalAssetRangeResponseCallback = ContractAssetResponseCallback;
     static constexpr size_t MAX_VISIT_VENUE_ID_BYTES = 256;
     [[nodiscard]] static bool isValidVisitVenueId(std::string_view venueId);
-    using VisitRequestCallback = std::function<void(uint64_t, const std::string&)>;
-    using VisitResultCallback = std::function<void(uint64_t, const std::string&, bool, const std::string&)>;
+    using VisitRequestCallback = std::function<void(uint64_t, const std::string&, bool)>;
+    using VisitResultCallback = std::function<void(uint64_t, const std::string&, bool, const std::string&, bool)>;
 
     struct VisitSceneScope {
         std::string appId;
@@ -1034,12 +1036,12 @@ public:
     [[nodiscard]] Result<void> sendContractAssetResponse(const ContractAssetResponse& response);
     [[nodiscard]] Result<void> sendPortalAssetRangeRequest(const PortalAssetRangeRequest& request);
     [[nodiscard]] Result<void> sendPortalAssetRangeResponse(const ContractAssetResponse& response);
-    [[nodiscard]] Result<void> sendVisitRequest(uint64_t requestId, const std::string& venueId);
+    [[nodiscard]] Result<void> sendVisitRequest(uint64_t requestId, const std::string& venueId, bool leave = false);
     [[nodiscard]] Result<void> sendVisitSceneRequest(const VisitSceneRequest& request);
     [[nodiscard]] Result<void> sendVisitSceneSnapshot(const VisitSceneSnapshot& snapshot);
     [[nodiscard]] Result<void> sendVisitScenePublication(const VisitScenePublication& publication);
     [[nodiscard]] Result<void> sendVisitResult(uint64_t requestId, const std::string& venueId, bool accepted,
-                                               const std::string& detail);
+                                               const std::string& detail, bool leave = false);
 
     // Diagnostics
     const std::string& getSessionId() const noexcept {
@@ -1847,7 +1849,7 @@ private:
     std::vector<uint8_t> _contractHello;
     uint8_t _contractCapabilities = 0;
     bool _handshakeRequested = false;
-    bool _legacyHandshakeReceived = false;
+    bool _ordinaryHandshakeReceived = false;
     std::string _clientType;
     std::string _clientId;
     std::string _manifest;

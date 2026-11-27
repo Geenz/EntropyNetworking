@@ -68,6 +68,27 @@ target_include_directories(EntropyNetworkingTests PRIVATE ${CMAKE_CURRENT_SOURCE
 include(GoogleTest)
 gtest_discover_tests(EntropyNetworkingTests)
 
+set(_wire_reflect_tool "${ENTROPY_REFLECT_EXECUTABLE}")
+if(NOT _wire_reflect_tool AND TARGET EntropyCore::ReflectTool)
+    set(_wire_reflect_tool "$<TARGET_FILE:EntropyCore::ReflectTool>")
+elseif(NOT _wire_reflect_tool AND TARGET entropy-reflect)
+    set(_wire_reflect_tool "$<TARGET_FILE:entropy-reflect>")
+endif()
+
+if(_wire_reflect_tool)
+    add_test(NAME EntropyNetworking.PlatformWireOrdinalGeneration
+        COMMAND "${CMAKE_COMMAND}"
+            "-DREFLECT_TOOL=${_wire_reflect_tool}"
+            "-DWIRE_TOOL=$<TARGET_FILE:EntropyNetworking::PlatformWireGen>"
+            "-DCAPNP_EXECUTABLE=${CAPNP_EXECUTABLE}"
+            "-DCAPNP_INCLUDE=${CAPNP_INCLUDE_DIRECTORY}"
+            "-DNETWORKING_INCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/../src"
+            "-DCORE_INCLUDE=$<TARGET_PROPERTY:EntropyCore::Core,INTERFACE_INCLUDE_DIRECTORIES>"
+            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/platform-wire-ordinals/$<CONFIG>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/CheckPlatformWireOrdinals.cmake")
+    set_tests_properties(EntropyNetworking.PlatformWireOrdinalGeneration PROPERTIES TIMEOUT 180)
+endif()
+
 
 # Fuzzing target (optional)
 option(ENABLE_FUZZING "Build fuzzing targets (requires Clang/libFuzzer)" OFF)

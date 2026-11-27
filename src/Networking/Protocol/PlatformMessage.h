@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "Networking/Core/ConnectionTypes.h"
 #include "Networking/Protocol/PlatformTypes.capnp.h"
 
 #include <capnp/message.h>
@@ -17,7 +18,6 @@ namespace EntropyEngine::Networking::Protocol {
 class PlatformMessage {
 public:
     static constexpr uint64_t MAGIC = 0x564f4c415259434fULL;
-    static constexpr uint32_t VERSION = 1;
 
     enum Which : uint64_t {
 #define VOLARY_PLATFORM_OPERATION(name, Name, UPPER_NAME, Type, id) UPPER_NAME = id,
@@ -68,7 +68,7 @@ public:
         auto frame = message.initRoot<PlatformFrame>();
         auto header = frame.initHeader();
         header.setMagic(MAGIC);
-        header.setVersion(VERSION);
+        header.setVersion(SESSION_PROTOCOL_VERSION);
         return Builder(frame);
     }
 
@@ -76,7 +76,7 @@ public:
         auto frame = message.getRoot<PlatformFrame>();
         KJ_REQUIRE(frame.hasHeader() && frame.hasBody() && frame.getBody().isStruct(), "Incomplete platform frame");
         const auto header = frame.getHeader();
-        KJ_REQUIRE(header.getMagic() == MAGIC && header.getVersion() == VERSION, "Invalid platform frame header");
+        KJ_REQUIRE(header.getMagic() == MAGIC && header.getVersion() == SESSION_PROTOCOL_VERSION, "Invalid platform frame header");
         switch (header.getOperationId()) {
 #define VOLARY_PLATFORM_OPERATION(name, Name, UPPER_NAME, Type, id) case id: break;
 #include <Networking/Protocol/PlatformOperations.inc>

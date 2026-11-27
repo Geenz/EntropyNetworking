@@ -44,18 +44,23 @@ public:
                 frame.state.requestId = wire.getRequestId();
                 return Decoded::ok(frame);
             }
-            const auto message = Protocol::PlatformMessage::read(reader);
-            switch (message.which()) {
+            const auto frame = reader.getRoot<Protocol::PlatformFrame>();
+            if (!frame.hasHeader() || frame.getHeader().getMagic() != TEST_SESSION_MAGIC) {
+                return Decoded::ok(std::nullopt);
+            }
+
+            const auto body = frame.getBody().getAs<capnp::AnyStruct>();
+            switch (frame.getHeader().getOperationId()) {
                 case Protocol::PlatformMessage::HANDSHAKE:
-                    return Decoded::ok(SessionProtocolFrame{SessionProtocolKind::Hello, capnp::AnyStruct::Reader(message.getHandshake())});
+                    return Decoded::ok(SessionProtocolFrame{SessionProtocolKind::Hello, body});
                 case Protocol::PlatformMessage::HANDSHAKE_RESPONSE:
-                    return Decoded::ok(SessionProtocolFrame{SessionProtocolKind::Reply, capnp::AnyStruct::Reader(message.getHandshakeResponse())});
+                    return Decoded::ok(SessionProtocolFrame{SessionProtocolKind::Reply, body});
                 case Protocol::PlatformMessage::HEARTBEAT:
-                    return Decoded::ok(SessionProtocolFrame{SessionProtocolKind::Heartbeat, capnp::AnyStruct::Reader(message.getHeartbeat())});
+                    return Decoded::ok(SessionProtocolFrame{SessionProtocolKind::Heartbeat, body});
                 case Protocol::PlatformMessage::HEARTBEAT_RESPONSE:
-                    return Decoded::ok(SessionProtocolFrame{SessionProtocolKind::HeartbeatResponse, capnp::AnyStruct::Reader(message.getHeartbeatResponse())});
+                    return Decoded::ok(SessionProtocolFrame{SessionProtocolKind::HeartbeatResponse, body});
                 default:
-                    return Decoded::ok(std::nullopt);
+                    return Decoded::err(NetworkError::InvalidMessage, "Unknown test session operation");
             }
         } catch (const std::exception&) {
             return Decoded::ok(std::nullopt);
@@ -81,7 +86,9 @@ public:
             default:
                 return Result<std::vector<uint8_t>>::err(NetworkError::InvalidParameter, "Invalid test frame");
         }
-        write(builder.getRoot<Protocol::PlatformFrame>().getBody().getAs<capnp::AnyStruct>());
+        auto frame = builder.getRoot<Protocol::PlatformFrame>();
+        frame.getHeader().setMagic(TEST_SESSION_MAGIC);
+        write(frame.getBody().getAs<capnp::AnyStruct>());
         return serialize(builder);
     }
 
@@ -105,6 +112,9 @@ public:
         wire.setRequestId(state.requestId);
         return serialize(builder);
     }
+
+private:
+    static constexpr uint64_t TEST_SESSION_MAGIC = 0x564f4c5445535453ULL;
 };
 
 

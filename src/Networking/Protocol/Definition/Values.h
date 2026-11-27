@@ -11,8 +11,8 @@
 namespace Volary::PlatformWire {
 
 struct VOLARY_PLATFORM_RECORD PropertyHash128 {
-    VOLARY_PLATFORM_MEMBER(0, std::uint64_t, high);
-    VOLARY_PLATFORM_MEMBER(1, std::uint64_t, low);
+    VOLARY_PLATFORM_MEMBER(std::uint64_t, high);
+    VOLARY_PLATFORM_MEMBER(std::uint64_t, low);
 };
 
 enum class VOLARY_PLATFORM_ENUM PropertyType : std::uint16_t {
@@ -49,69 +49,69 @@ enum class VOLARY_PLATFORM_ENUM PropertyType : std::uint16_t {
 };
 
 struct VOLARY_PLATFORM_RECORD Vec2 {
-    VOLARY_PLATFORM_MEMBER(0, float, x);
-    VOLARY_PLATFORM_MEMBER(1, float, y);
+    VOLARY_PLATFORM_MEMBER(float, x);
+    VOLARY_PLATFORM_MEMBER(float, y);
 };
 
 struct VOLARY_PLATFORM_RECORD Vec3 {
-    VOLARY_PLATFORM_MEMBER(0, float, x);
-    VOLARY_PLATFORM_MEMBER(1, float, y);
-    VOLARY_PLATFORM_MEMBER(2, float, z);
+    VOLARY_PLATFORM_MEMBER(float, x);
+    VOLARY_PLATFORM_MEMBER(float, y);
+    VOLARY_PLATFORM_MEMBER(float, z);
 };
 
 struct VOLARY_PLATFORM_RECORD Vec4 {
-    VOLARY_PLATFORM_MEMBER(0, float, x);
-    VOLARY_PLATFORM_MEMBER(1, float, y);
-    VOLARY_PLATFORM_MEMBER(2, float, z);
-    VOLARY_PLATFORM_MEMBER(3, float, w);
+    VOLARY_PLATFORM_MEMBER(float, x);
+    VOLARY_PLATFORM_MEMBER(float, y);
+    VOLARY_PLATFORM_MEMBER(float, z);
+    VOLARY_PLATFORM_MEMBER(float, w);
 };
 
 struct VOLARY_PLATFORM_RECORD Quat {
-    VOLARY_PLATFORM_MEMBER(0, float, x);
-    VOLARY_PLATFORM_MEMBER(1, float, y);
-    VOLARY_PLATFORM_MEMBER(2, float, z);
-    VOLARY_PLATFORM_MEMBER(3, float, w);
+    VOLARY_PLATFORM_MEMBER(float, x);
+    VOLARY_PLATFORM_MEMBER(float, y);
+    VOLARY_PLATFORM_MEMBER(float, z);
+    VOLARY_PLATFORM_MEMBER(float, w);
 };
 
 struct VOLARY_PLATFORM_RECORD Mat3 {
-    VOLARY_PLATFORM_MEMBER(0, Vec3, col0);
-    VOLARY_PLATFORM_MEMBER(1, Vec3, col1);
-    VOLARY_PLATFORM_MEMBER(2, Vec3, col2);
+    VOLARY_PLATFORM_MEMBER(Vec3, col0);
+    VOLARY_PLATFORM_MEMBER(Vec3, col1);
+    VOLARY_PLATFORM_MEMBER(Vec3, col2);
 };
 
 struct VOLARY_PLATFORM_RECORD Mat4 {
-    VOLARY_PLATFORM_MEMBER(0, Vec4, col0);
-    VOLARY_PLATFORM_MEMBER(1, Vec4, col1);
-    VOLARY_PLATFORM_MEMBER(2, Vec4, col2);
-    VOLARY_PLATFORM_MEMBER(3, Vec4, col3);
+    VOLARY_PLATFORM_MEMBER(Vec4, col0);
+    VOLARY_PLATFORM_MEMBER(Vec4, col1);
+    VOLARY_PLATFORM_MEMBER(Vec4, col2);
+    VOLARY_PLATFORM_MEMBER(Vec4, col3);
 };
 
 struct VOLARY_PLATFORM_RECORD Pose3D {
-    VOLARY_PLATFORM_MEMBER(0, Vec3, position);
-    VOLARY_PLATFORM_MEMBER(1, Quat, orientation);
+    VOLARY_PLATFORM_MEMBER(Vec3, position);
+    VOLARY_PLATFORM_MEMBER(Quat, orientation);
 };
 
 struct VOLARY_PLATFORM_RECORD KeyValue {
-    VOLARY_PLATFORM_MEMBER(0, Text, key);
-    VOLARY_PLATFORM_MEMBER(1, Text, value);
+    VOLARY_PLATFORM_MEMBER(Text, key);
+    VOLARY_PLATFORM_MEMBER(Text, value);
 };
 
 struct VOLARY_PLATFORM_RECORD PropertyValue {
-    VOLARY_PLATFORM_ALTERNATIVE(0, std::int32_t, int32, "int32", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(1, std::int64_t, int64, "int64", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(2, float, float32, "float32", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(3, double, float64, "float64", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(4, Vec2, vec2, "vec2", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(5, Vec3, vec3, "vec3", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(6, Vec4, vec4, "vec4", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(7, Quat, quat, "quat", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(8, Text, string, "string", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(9, bool, bool_, "bool", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(10, Data, bytes, "bytes", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(11, Data, assetId, "assetId", "*");  // 32-byte SHA-256 asset identifier
-    VOLARY_PLATFORM_ALTERNATIVE(12, Mat3, mat3, "mat3", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(13, Mat4, mat4, "mat4", "*");
-    VOLARY_PLATFORM_ALTERNATIVE(14, List<Data>, assetIdArray, "assetIdArray", "*");  // List of 32-byte AssetIds
+    VOLARY_PLATFORM_ALTERNATIVE(std::int32_t, int32, "int32", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(std::int64_t, int64, "int64", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(float, float32, "float32", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(double, float64, "float64", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(Vec2, vec2, "vec2", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(Vec3, vec3, "vec3", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(Vec4, vec4, "vec4", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(Quat, quat, "quat", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(Text, string, "string", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(bool, bool_, "bool", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(Data, bytes, "bytes", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(Data, assetId, "assetId", "*");  // 32-byte SHA-256 asset identifier
+    VOLARY_PLATFORM_ALTERNATIVE(Mat3, mat3, "mat3", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(Mat4, mat4, "mat4", "*");
+    VOLARY_PLATFORM_ALTERNATIVE(List<Data>, assetIdArray, "assetIdArray", "*");  // List of 32-byte AssetIds
 };
 
 }  // namespace Volary::PlatformWire

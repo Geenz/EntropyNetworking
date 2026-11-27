@@ -28,7 +28,7 @@
 namespace EntropyEngine::Networking
 {
 
-/// Session protocol version advertised by discovery and offered in the handshake.
+/// Session wire version used by discovery, frame headers, and handshake offers.
 inline constexpr uint32_t SESSION_PROTOCOL_VERSION = 1;
 
 // Default configuration constants

@@ -8,6 +8,7 @@
 #include <EntropyReflect/CodeText.h>
 #include <EntropyReflect/Generator.h>
 #include <EntropyReflect/IGeneratorModule.h>
+#include <Networking/Protocol/FieldOrdinals.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Support/SHA256.h>
 
@@ -103,11 +104,12 @@ public:
     void registerAnnotations(Annotations& annotations) const override {
         constexpr auto INTEGER = Annotations::ArgumentKind::Integer;
         constexpr auto STRING = Annotations::ArgumentKind::String;
+        constexpr auto BOOLEAN = Annotations::ArgumentKind::Boolean;
         for (const auto& [name, target, tag, arguments] : {
                  std::tuple{RECORD, "record", "Record", std::vector<Annotations::ArgumentKind>{}},
                  std::tuple{ENUM, "enum", "Enum", std::vector<Annotations::ArgumentKind>{}},
                  std::tuple{OPERATIONS, "record", "Operations", std::vector<Annotations::ArgumentKind>{}},
-                 std::tuple{FIELD, "field", "Field", std::vector{INTEGER, STRING, STRING, STRING}}}) {
+                 std::tuple{FIELD, "field", "Field", std::vector{INTEGER, STRING, STRING, STRING, BOOLEAN}}}) {
             Annotations::Definition definition{std::string(name), std::string(name),
                                                std::format("Volary::PlatformWire::Tag::{}", tag), {target}, arguments, {}};
             definition.optionalTag = true;
@@ -300,6 +302,7 @@ private:
                            const std::map<std::string, std::string>& types, std::vector<Field>& result, bool operations) {
         std::set<std::string> names;
         std::map<std::string, size_t> groups;
+        std::vector<std::optional<unsigned>> ordinals;
         if (!declaration.json().value("complete", false) || !declaration.json().at("bases").empty()) {
             run.report->error(declaration.json().value("location", Json()), "Platform wire record must be complete and have no bases");
             return false;
@@ -313,15 +316,25 @@ private:
                 run.report->error(location, "Platform wire field requires exactly one annotation");
                 return false;
             }
-            const auto ordinalText = text((*annotation)[0], "value");
-            unsigned ordinal = 0;
-            const auto parsed = std::from_chars(ordinalText.data(), ordinalText.data() + ordinalText.size(), ordinal);
+
+            std::optional<unsigned> ordinal;
+            if ((*annotation)[4].at("value").get<bool>()) {
+                const auto ordinalText = text((*annotation)[0], "value");
+                unsigned number = 0;
+                const auto parsed = std::from_chars(ordinalText.data(), ordinalText.data() + ordinalText.size(), number);
+                if (parsed.ec != std::errc{} || parsed.ptr != ordinalText.data() + ordinalText.size() || number > 65535) {
+                    run.report->error(location, "Invalid platform wire ordinal");
+                    return false;
+                }
+
+                ordinal = number;
+            }
+
             const std::string name(text((*annotation)[1], "value"));
             const std::string defaultValue(text((*annotation)[2], "value"));
             const std::string group(text((*annotation)[3], "value"));
             auto type = wireType(description, field.type(), types);
-            if (ordinalText.empty() || parsed.ec != std::errc{} || parsed.ptr != ordinalText.data() + ordinalText.size() ||
-                ordinal > 65535 || !wireName(name, false) || !names.insert(name).second || !type ||
+            if (!wireName(name, false) || !names.insert(name).second || !type ||
                 (!group.empty() && group != "*" && !wireName(group, false)) ||
                 (operations && (!group.empty() || !defaultValue.empty() || field.type().semantic().kind() != "record" ||
                                 !types.contains(std::string(field.type().semantic().id()))))) {
@@ -335,7 +348,9 @@ private:
             if (!group.empty()) {
                 ++groups[group];
             }
-            result.push_back({ordinal, name, *type, defaultValue, group});
+
+            ordinals.push_back(ordinal);
+            result.push_back({0, name, *type, defaultValue, group});
         }
         for (const auto& [group, count] : groups) {
             if (count < 2 || (group != "*" && names.contains(group))) {
@@ -343,13 +358,18 @@ private:
                 return false;
             }
         }
-        std::ranges::sort(result, {}, &Field::ordinal);
-        for (size_t index = 0; index < result.size(); ++index) {
-            if (result[index].ordinal != index) {
-                run.report->error(declaration.json().value("location", Json()), "Platform wire ordinals must be contiguous and unique");
-                return false;
-            }
+        const auto ordinalError = Volary::Networking::assignFieldOrdinals(ordinals);
+        if (!ordinalError.empty()) {
+            run.report->error(declaration.json().value("location", Json()),
+                              std::format("Platform wire ordinal assignment failed ({})", ordinalError));
+            return false;
         }
+
+        for (size_t index = 0; index < result.size(); ++index) {
+            result[index].ordinal = *ordinals[index];
+        }
+
+        std::ranges::sort(result, {}, &Field::ordinal);
         return true;
     }
 

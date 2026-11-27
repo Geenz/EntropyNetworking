@@ -1110,12 +1110,13 @@ public:
                                                          const NetworkSession::PortalAssetRangeRequest& request);
     [[nodiscard]] Result<void> sendPortalAssetRangeResponse(const SessionHandle& handle,
                                                           const NetworkSession::ContractAssetResponse& response);
-    [[nodiscard]] Result<void> sendVisitRequest(const SessionHandle& handle, uint64_t requestId, const std::string& venueId);
+    [[nodiscard]] Result<void> sendVisitRequest(const SessionHandle& handle, uint64_t requestId,
+                                                const std::string& venueId, bool leave = false);
     [[nodiscard]] Result<void> sendVisitSceneRequest(const SessionHandle& handle, const NetworkSession::VisitSceneRequest& request);
     [[nodiscard]] Result<void> sendVisitSceneSnapshot(const SessionHandle& handle, const NetworkSession::VisitSceneSnapshot& snapshot);
     [[nodiscard]] Result<void> sendVisitScenePublication(const SessionHandle& handle, const NetworkSession::VisitScenePublication& publication);
     [[nodiscard]] Result<void> sendVisitResult(const SessionHandle& handle, uint64_t requestId, const std::string& venueId,
-                                              bool accepted, const std::string& detail);
+                                              bool accepted, const std::string& detail, bool leave = false);
 
     // Scene management send methods
 

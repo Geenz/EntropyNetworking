@@ -2306,7 +2306,8 @@ Result<void> SessionManager::sendVisitScenePublication(const SessionHandle& hand
     return slot.session->sendVisitScenePublication(value);
 }
 
-Result<void> SessionManager::sendVisitRequest(const SessionHandle& handle, uint64_t requestId, const std::string& venueId) {
+Result<void> SessionManager::sendVisitRequest(const SessionHandle& handle, uint64_t requestId,
+                                              const std::string& venueId, bool leave) {
     if (!validateHandle(handle)) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
@@ -2317,11 +2318,11 @@ Result<void> SessionManager::sendVisitRequest(const SessionHandle& handle, uint6
         return Result<void>::err(NetworkError::InvalidParameter, "Session not initialized");
     }
 
-    return slot.session->sendVisitRequest(requestId, venueId);
+    return slot.session->sendVisitRequest(requestId, venueId, leave);
 }
 
 Result<void> SessionManager::sendVisitResult(const SessionHandle& handle, uint64_t requestId, const std::string& venueId,
-                                            bool accepted, const std::string& detail) {
+                                            bool accepted, const std::string& detail, bool leave) {
     if (!validateHandle(handle)) {
         return Result<void>::err(NetworkError::InvalidParameter, "Invalid session handle");
     }
@@ -2332,7 +2333,7 @@ Result<void> SessionManager::sendVisitResult(const SessionHandle& handle, uint64
         return Result<void>::err(NetworkError::InvalidParameter, "Session not initialized");
     }
 
-    return slot.session->sendVisitResult(requestId, venueId, accepted, detail);
+    return slot.session->sendVisitResult(requestId, venueId, accepted, detail, leave);
 }
 
 Result<void> SessionManager::sendHeartbeat(const SessionHandle& handle) {

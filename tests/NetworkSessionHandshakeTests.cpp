@@ -33,56 +33,6 @@ using namespace EntropyEngine::Networking;
 namespace {
 const std::vector<uint8_t> LAUNCH_ID(16, 0x5A);
 
-class LegacyRejectingCodec final : public SessionProtocolCodec {
-public:
-    explicit LegacyRejectingCodec(std::shared_ptr<std::promise<void>> refused) : _refused(std::move(refused)) {}
-
-    Result<std::optional<SessionProtocolFrame>> decode(capnp::MessageReader&) const override {
-        return Result<std::optional<SessionProtocolFrame>>::ok(std::nullopt);
-    }
-
-    Result<std::vector<uint8_t>> encode(SessionProtocolKind kind, const Writer&) const override {
-        if (kind == SessionProtocolKind::Reply) {
-            _refused->set_value();
-        }
-        return Result<std::vector<uint8_t>>::err(NetworkError::InvalidMessage, "Test refusal");
-    }
-
-private:
-    std::shared_ptr<std::promise<void>> _refused;
-};
-
-class RoleTestCodec final : public SessionProtocolCodec {
-public:
-    explicit RoleTestCodec(std::shared_ptr<std::promise<void>> refused) : _refused(std::move(refused)) {}
-
-    Result<std::optional<SessionProtocolFrame>> decode(capnp::MessageReader& reader) const override {
-        auto message = Protocol::PlatformMessage::read(reader);
-        if (message.isHandshake()) {
-            return Result<std::optional<SessionProtocolFrame>>::ok(
-                SessionProtocolFrame{SessionProtocolKind::Hello, capnp::AnyStruct::Reader(message.getHandshake())});
-        }
-        if (message.isHandshakeResponse()) {
-            return Result<std::optional<SessionProtocolFrame>>::ok(
-                SessionProtocolFrame{SessionProtocolKind::Reply, capnp::AnyStruct::Reader(message.getHandshakeResponse())});
-        }
-        return Result<std::optional<SessionProtocolFrame>>::ok(std::nullopt);
-    }
-
-    Result<std::vector<uint8_t>> encode(SessionProtocolKind, const Writer&) const override {
-        if (_responses.fetch_add(1) == 1) {
-            _refused->set_value();
-        }
-        capnp::MallocMessageBuilder builder;
-        Protocol::PlatformMessage::init(builder).initHandshakeResponse();
-        return serialize(builder);
-    }
-
-private:
-    std::shared_ptr<std::promise<void>> _refused;
-    mutable std::atomic<int> _responses{0};
-};
-
 Result<std::vector<uint8_t>> serializeContractStateSnapshot(const NetworkSession::ContractStateSnapshot& snapshot) {
     (void)snapshot;
     capnp::MallocMessageBuilder builder;
@@ -261,62 +211,162 @@ protected:
     std::unique_ptr<NetworkSession> clientSession;
 };
 
-TEST_F(NetworkSessionHandshakeTests, ConfiguredSessionRejectsLegacyContractHello) {
+TEST_F(NetworkSessionHandshakeTests, ConfiguredSessionRejectsSignedOfferInOrdinaryHandshake) {
     ASSERT_TRUE(connectSessions({}, {}, false, false));
-    auto refused = std::make_shared<std::promise<void>>();
+    const auto codec = std::make_shared<StateTestCodec>();
+    auto refused = std::make_shared<std::promise<std::string>>();
     auto refusal = refused->get_future();
     std::atomic<bool> handled{false};
     serverSession->setHandshakeExchangeHandler([&handled](std::span<const uint8_t>,
                                                            const NetworkSession::HandshakeExchangeContext&) {
         handled.store(true);
         return Result<NetworkSession::HandshakeExchangeStep>::ok({{}, false});
-    }, std::make_shared<LegacyRejectingCodec>(refused));
+    }, codec);
     serverSession->setupCallbacks();
+    clientConnHandle.setMessageCallback([codec, refused](const std::vector<uint8_t>& data) {
+        const auto words = deserialize(data);
+        ASSERT_TRUE(words.success());
+        capnp::FlatArrayMessageReader reader(words.value);
+        const auto decoded = codec->decode(reader);
+        ASSERT_TRUE(decoded.success());
+        ASSERT_TRUE(decoded.value.has_value());
+        ASSERT_EQ(decoded.value->kind, SessionProtocolKind::Reply);
+        refused->set_value(decoded.value->body.as<Protocol::HandshakeResponse>().getErrorMessage().cStr());
+    });
 
     capnp::MallocMessageBuilder builder;
     auto request = Protocol::PlatformMessage::init(builder).initHandshake();
-    request.setProtocolVersion(2);
+    request.setProtocolVersion(SESSION_PROTOCOL_VERSION);
     const uint8_t exchange = 1;
     request.setContractExchange(kj::arrayPtr(&exchange, 1));
     const auto serialized = serialize(builder);
     ASSERT_TRUE(serialized.success());
     ASSERT_TRUE(clientConnHandle.send(serialized.value).success());
     ASSERT_EQ(refusal.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(refusal.get(), "Contract handshake requires the session protocol");
     EXPECT_FALSE(handled.load());
+    EXPECT_FALSE(serverSession->isHandshakeComplete());
+}
+
+TEST_F(NetworkSessionHandshakeTests, ConfiguredServerRejectsSignedHelloWithUnsupportedBodyVersion) {
+    ASSERT_TRUE(connectSessions({}, {}, false, false));
+    const auto codec = std::make_shared<StateTestCodec>();
+    const auto refused = std::make_shared<std::promise<std::string>>();
+    auto refusal = refused->get_future();
+    serverSession->setHandshakeExchangeHandler([](std::span<const uint8_t>, const auto&) {
+        ADD_FAILURE() << "Unsupported handshake version reached the contract verifier";
+        return Result<NetworkSession::HandshakeExchangeStep>::err(NetworkError::HandshakeFailed);
+    }, codec);
+    serverSession->setHandshakeAdmissionCallback([](const auto&) {
+        ADD_FAILURE() << "Unsupported handshake version reached admission";
+        return Result<void>::ok();
+    });
+    serverSession->setupCallbacks();
+    clientConnHandle.setMessageCallback([codec, refused](const std::vector<uint8_t>& data) {
+        const auto words = deserialize(data);
+        ASSERT_TRUE(words.success());
+        capnp::FlatArrayMessageReader reader(words.value);
+        const auto decoded = codec->decode(reader);
+        ASSERT_TRUE(decoded.success());
+        ASSERT_TRUE(decoded.value.has_value());
+        ASSERT_EQ(decoded.value->kind, SessionProtocolKind::Reply);
+        const auto response = decoded.value->body.as<Protocol::HandshakeResponse>();
+        EXPECT_FALSE(response.getSuccess());
+        refused->set_value(response.getErrorMessage().cStr());
+    });
+
+    const auto encoded = codec->encode(SessionProtocolKind::Hello, [](capnp::AnyStruct::Builder body) {
+        auto hello = body.as<Protocol::Handshake>();
+        hello.setProtocolVersion(SESSION_PROTOCOL_VERSION + 1);
+        hello.setClientType("sdk");
+        hello.setClientId("app");
+        hello.setLaunchId(kj::arrayPtr(LAUNCH_ID.data(), LAUNCH_ID.size()));
+        const uint8_t offer = 1;
+        hello.setContractExchange(kj::arrayPtr(&offer, 1));
+    });
+    ASSERT_TRUE(encoded.success());
+    ASSERT_TRUE(clientConnHandle.send(encoded.value).success());
+    ASSERT_EQ(refusal.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(refusal.get(), "Invalid contract handshake request envelope");
+    EXPECT_FALSE(serverSession->isHandshakeComplete());
+}
+
+TEST_F(NetworkSessionHandshakeTests, UnconfiguredServerClosesOrdinaryHandshakeWithSignedOffer) {
+    ASSERT_TRUE(connectSessions({}, {}, false, false));
+    const auto disconnected = std::make_shared<std::promise<ConnectionState>>();
+    auto termination = disconnected->get_future();
+    serverSession->setDisconnectCallback([disconnected](ConnectionState state, const std::string&) {
+        disconnected->set_value(state);
+    });
+    serverSession->setupCallbacks();
+    clientConnHandle.setMessageCallback([](const std::vector<uint8_t>&) {
+        ADD_FAILURE() << "Signed refusal was sent without a session codec";
+    });
+
+    capnp::MallocMessageBuilder builder;
+    auto request = Protocol::PlatformMessage::init(builder).initHandshake();
+    request.setProtocolVersion(SESSION_PROTOCOL_VERSION);
+    const uint8_t exchange = 1;
+    request.setContractExchange(kj::arrayPtr(&exchange, 1));
+    const auto wireRequest = serialize(builder);
+    ASSERT_TRUE(wireRequest.success());
+    ASSERT_TRUE(clientConnHandle.send(wireRequest.value).success());
+    ASSERT_EQ(termination.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(termination.get(), ConnectionState::Disconnected);
     EXPECT_FALSE(serverSession->isHandshakeComplete());
 }
 
 TEST_F(NetworkSessionHandshakeTests, ConfiguredServerRejectsReplyWhileAwaitingProof) {
     ASSERT_TRUE(connectSessions({}, {}, false, false));
-    auto refused = std::make_shared<std::promise<void>>();
+    const auto codec = std::make_shared<StateTestCodec>();
+    const auto challenged = std::make_shared<std::promise<void>>();
+    auto challenge = challenged->get_future();
+    auto refused = std::make_shared<std::promise<std::string>>();
     auto refusal = refused->get_future();
     serverSession->setHandshakeExchangeHandler([](std::span<const uint8_t>,
                                                    const NetworkSession::HandshakeExchangeContext&) {
         return Result<NetworkSession::HandshakeExchangeStep>::ok({{2}, false});
-    }, std::make_shared<RoleTestCodec>(refused));
+    }, codec);
     serverSession->setHandshakeAdmissionCallback([](const NetworkSession::HandshakeExchangeContext&) {
         return Result<void>::ok();
     });
     serverSession->setupCallbacks();
+    clientConnHandle.setMessageCallback([codec, challenged, refused](const std::vector<uint8_t>& data) {
+        const auto words = deserialize(data);
+        ASSERT_TRUE(words.success());
+        capnp::FlatArrayMessageReader reader(words.value);
+        const auto decoded = codec->decode(reader);
+        ASSERT_TRUE(decoded.success());
+        ASSERT_TRUE(decoded.value.has_value());
+        ASSERT_EQ(decoded.value->kind, SessionProtocolKind::Reply);
+        const auto response = decoded.value->body.as<Protocol::HandshakeResponse>();
+        EXPECT_FALSE(response.getSuccess());
+        if (response.hasContractExchange()) {
+            challenged->set_value();
+        } else {
+            refused->set_value(response.getErrorMessage().cStr());
+        }
+    });
 
-    capnp::MallocMessageBuilder helloBuilder;
-    auto hello = Protocol::PlatformMessage::init(helloBuilder).initHandshake();
-    hello.setProtocolVersion(2);
-    hello.setClientType("sdk");
-    hello.setClientId("app");
-    hello.setLaunchId(kj::arrayPtr(LAUNCH_ID.data(), LAUNCH_ID.size()));
-    const uint8_t offer = 1;
-    hello.setContractExchange(kj::arrayPtr(&offer, 1));
-    const auto request = serialize(helloBuilder);
+    const auto request = codec->encode(SessionProtocolKind::Hello, [](capnp::AnyStruct::Builder body) {
+        auto hello = body.as<Protocol::Handshake>();
+        hello.setProtocolVersion(SESSION_PROTOCOL_VERSION);
+        hello.setClientType("sdk");
+        hello.setClientId("app");
+        hello.setLaunchId(kj::arrayPtr(LAUNCH_ID.data(), LAUNCH_ID.size()));
+        const uint8_t offer = 1;
+        hello.setContractExchange(kj::arrayPtr(&offer, 1));
+    });
     ASSERT_TRUE(request.success());
     ASSERT_TRUE(clientConnHandle.send(request.value).success());
+    ASSERT_EQ(challenge.wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
-    capnp::MallocMessageBuilder replyBuilder;
-    Protocol::PlatformMessage::init(replyBuilder).initHandshakeResponse();
-    const auto reply = serialize(replyBuilder);
+    const auto reply = codec->encode(SessionProtocolKind::Reply, [](capnp::AnyStruct::Builder) {
+    });
     ASSERT_TRUE(reply.success());
     ASSERT_TRUE(clientConnHandle.send(reply.value).success());
     ASSERT_EQ(refusal.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(refusal.get(), "Peer sent a handshake response during the server contract handshake");
     EXPECT_FALSE(serverSession->isHandshakeComplete());
 }
 
@@ -1099,6 +1149,52 @@ TEST_F(NetworkSessionHandshakeTests, CanvasVisitSceneFramesAreBoundedDirectional
     ASSERT_EQ(requestFuture.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     EXPECT_EQ(requestFuture.get().scope, request.scope);
 
+    using Command = NetworkSession::ContractCommandFrame;
+    using Kind = NetworkSession::ContractCommandKind;
+    using Status = NetworkSession::ContractCommandStatus;
+    auto cancel = contractCall({});
+    cancel.actor = NetworkSession::ContractCommandActor::Visitor;
+    cancel.kind = Kind::Cancel;
+    cancel.originCanvas = "home";
+    cancel.callerPrincipal = "home";
+    cancel.stateOperationId = 17;
+    cancel.nativeId = 42;
+    cancel.publicationGeneration = 91;
+    cancel.entityUuid[6] = 0x40;
+    cancel.entityUuid[8] = 0x80;
+    auto receivedCancel = std::make_shared<std::promise<Command>>();
+    auto cancelFuture = receivedCancel->get_future();
+    serverSession->setContractCommandCallback([receivedCancel](Command frame) {
+        receivedCancel->set_value(std::move(frame));
+    });
+    EXPECT_EQ(serverSession->sendContractCommand(cancel).error, NetworkError::HandshakeFailed);
+    ASSERT_TRUE(clientSession->sendContractCommand(cancel).success());
+    ASSERT_EQ(cancelFuture.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    const auto venueCancellation = cancelFuture.get();
+    EXPECT_EQ(venueCancellation.kind, Kind::Cancel);
+    EXPECT_EQ(venueCancellation.requestId, cancel.requestId);
+    EXPECT_EQ(venueCancellation.publicationGeneration, cancel.publicationGeneration);
+
+    auto ack = cancel;
+    ack.kind = Kind::CancelAck;
+    EXPECT_EQ(serverSession->sendContractCommand(ack).error, NetworkError::InvalidParameter);
+    for (const auto terminal : {Status::Canceled, Status::AlreadyDispatched}) {
+        ack.status = terminal;
+        EXPECT_EQ(clientSession->sendContractCommand(ack).error, NetworkError::HandshakeFailed);
+        auto receivedAck = std::make_shared<std::promise<Command>>();
+        auto ackFuture = receivedAck->get_future();
+        clientSession->setContractCommandCallback([receivedAck](Command frame) {
+            receivedAck->set_value(std::move(frame));
+        });
+        ASSERT_TRUE(serverSession->sendContractCommand(ack).success());
+        ASSERT_EQ(ackFuture.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        const auto result = ackFuture.get();
+        EXPECT_EQ(result.kind, Kind::CancelAck);
+        EXPECT_EQ(result.status, terminal);
+        EXPECT_EQ(result.requestId, cancel.requestId);
+        EXPECT_EQ(result.entityUuid, cancel.entityUuid);
+    }
+
     Snapshot snapshot;
     snapshot.scope = request.scope;
     snapshot.requestId = request.requestId;
@@ -1329,7 +1425,7 @@ TEST_F(NetworkSessionHandshakeTests, PairedPortalUsesOrdinaryTrafficOnlyAfterBot
     using Step = NetworkSession::HandshakeExchangeStep;
     using Context = NetworkSession::HandshakeExchangeContext;
     ASSERT_TRUE(connectSessions({}, {}, false, false));
-    serverSession->setPortalPairingRequired(true, true);
+    serverSession->setPortalPairingRequired(true);
     clientSession->setPortalPairingRequired(true);
     serverSession->setHandshakeExchangeHandler([](std::span<const uint8_t> data, const Context& context) {
         EXPECT_TRUE(context.instanceToken.empty());
@@ -1365,29 +1461,49 @@ TEST_F(NetworkSessionHandshakeTests, PairedPortalUsesOrdinaryTrafficOnlyAfterBot
     const auto wrongDirectionCount = std::make_shared<std::atomic<unsigned>>(0);
     const auto visitRequest = std::make_shared<std::promise<void>>();
     const auto visitResult = std::make_shared<std::promise<void>>();
+    const auto leaveRequest = std::make_shared<std::promise<void>>();
+    const auto leaveResult = std::make_shared<std::promise<void>>();
     auto requestReceived = visitRequest->get_future();
     auto resultReceived = visitResult->get_future();
-    serverSession->setVisitRequestCallback([requestCount, visitRequest, venueId](uint64_t requestId, const std::string& venue) {
-        EXPECT_EQ(requestId, 7u);
-        EXPECT_EQ(venue, venueId);
-        if (requestCount->fetch_add(1) == 0) {
-            visitRequest->set_value();
-        }
-    });
-    clientSession->setVisitResultCallback(
-        [resultCount, visitResult, venueId](uint64_t requestId, const std::string& venue, bool allowed, const std::string& detail) {
-            EXPECT_EQ(requestId, 7u);
+    auto leaveRequestReceived = leaveRequest->get_future();
+    auto leaveResultReceived = leaveResult->get_future();
+    serverSession->setVisitRequestCallback(
+        [requestCount, visitRequest, leaveRequest, venueId](uint64_t requestId, const std::string& venue, bool leave) {
             EXPECT_EQ(venue, venueId);
-            EXPECT_FALSE(allowed);
-            EXPECT_EQ(detail, "Venue unavailable");
-            if (resultCount->fetch_add(1) == 0) {
-                visitResult->set_value();
+            const auto index = requestCount->fetch_add(1);
+            if (index == 0) {
+                EXPECT_EQ(requestId, 7u);
+                EXPECT_FALSE(leave);
+                visitRequest->set_value();
+            } else if (index == 1) {
+                EXPECT_EQ(requestId, 8u);
+                EXPECT_TRUE(leave);
+                leaveRequest->set_value();
             }
         });
-    clientSession->setVisitRequestCallback([wrongDirectionCount](uint64_t, const std::string&) {
+    clientSession->setVisitResultCallback(
+        [resultCount, visitResult, leaveResult, venueId](uint64_t requestId, const std::string& venue, bool accepted,
+                                                        const std::string& detail, bool leave) {
+            EXPECT_EQ(venue, venueId);
+            const auto index = resultCount->fetch_add(1);
+            if (index == 0) {
+                EXPECT_EQ(requestId, 7u);
+                EXPECT_FALSE(accepted);
+                EXPECT_FALSE(leave);
+                EXPECT_EQ(detail, "Venue unavailable");
+                visitResult->set_value();
+            } else if (index == 1) {
+                EXPECT_EQ(requestId, 8u);
+                EXPECT_TRUE(accepted);
+                EXPECT_TRUE(leave);
+                EXPECT_TRUE(detail.empty());
+                leaveResult->set_value();
+            }
+        });
+    clientSession->setVisitRequestCallback([wrongDirectionCount](uint64_t, const std::string&, bool) {
         ++*wrongDirectionCount;
     });
-    serverSession->setVisitResultCallback([wrongDirectionCount](uint64_t, const std::string&, bool, const std::string&) {
+    serverSession->setVisitResultCallback([wrongDirectionCount](uint64_t, const std::string&, bool, const std::string&, bool) {
         ++*wrongDirectionCount;
     });
 
@@ -1416,6 +1532,9 @@ TEST_F(NetworkSessionHandshakeTests, PairedPortalUsesOrdinaryTrafficOnlyAfterBot
     command.publicationGeneration = 23;
     command.entityUuid[6] = 0x40;
     command.entityUuid[8] = 0x80;
+    auto cancel = command;
+    cancel.kind = NetworkSession::ContractCommandKind::Cancel;
+    EXPECT_EQ(clientSession->sendContractCommand(cancel).error, NetworkError::HandshakeFailed);
     auto commands = std::make_shared<std::vector<Frame>>();
     auto commandReceived = std::make_shared<std::promise<std::vector<Frame>>>();
     auto commandFuture = commandReceived->get_future();
@@ -1781,9 +1900,29 @@ TEST_F(NetworkSessionHandshakeTests, PairedPortalUsesOrdinaryTrafficOnlyAfterBot
     ASSERT_TRUE(serverSession->sendVisitResult(7, venueId, false, "Venue unavailable").success());
     ASSERT_EQ(requestReceived.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     ASSERT_EQ(resultReceived.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    EXPECT_EQ(requestCount->load(), 1u);
-    EXPECT_EQ(resultCount->load(), 1u);
+    ASSERT_TRUE(clientSession->sendVisitRequest(8, venueId, true).success());
+    ASSERT_TRUE(serverSession->sendVisitResult(8, venueId, true, {}, true).success());
+    ASSERT_EQ(leaveRequestReceived.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(leaveResultReceived.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(requestCount->load(), 2u);
+    EXPECT_EQ(resultCount->load(), 2u);
     EXPECT_EQ(wrongDirectionCount->load(), 0u);
+
+    const auto disconnected = std::make_shared<std::promise<ConnectionState>>();
+    auto termination = disconnected->get_future();
+    serverSession->setDisconnectCallback([disconnected](ConnectionState state, const std::string&) {
+        disconnected->set_value(state);
+    });
+    capnp::MallocMessageBuilder ordinaryHelloBuilder;
+    auto ordinaryHello = Protocol::PlatformMessage::init(ordinaryHelloBuilder).initHandshake();
+    ordinaryHello.setProtocolVersion(SESSION_PROTOCOL_VERSION);
+    ordinaryHello.setClientType("sdk");
+    ordinaryHello.setClientId("ordinary-client");
+    const auto ordinaryHelloBytes = serialize(ordinaryHelloBuilder);
+    ASSERT_TRUE(ordinaryHelloBytes.success());
+    ASSERT_TRUE(clientConnHandle.send(ordinaryHelloBytes.value).success());
+    ASSERT_EQ(termination.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_EQ(termination.get(), ConnectionState::Disconnected);
 }
 
 TEST_F(NetworkSessionHandshakeTests, RequiredPortalPairingRejectsLegacyHello) {
@@ -1938,7 +2077,7 @@ TEST_F(NetworkSessionHandshakeTests, ContractCapacityRefusalIsRetryable) {
     EXPECT_FALSE(clientSession->isHandshakeComplete());
 }
 
-TEST_F(NetworkSessionHandshakeTests, LegacyRefusalIgnoresRetryableCapacityHint) {
+TEST_F(NetworkSessionHandshakeTests, OrdinaryRefusalIgnoresRetryableCapacityHint) {
     ASSERT_TRUE(connectSessions({}, {}, false, false));
     const auto error = std::make_shared<std::promise<NetworkError>>();
     auto refusal = error->get_future();
@@ -1959,7 +2098,7 @@ TEST_F(NetworkSessionHandshakeTests, LegacyRefusalIgnoresRetryableCapacityHint) 
     EXPECT_EQ(refusal.get(), NetworkError::HandshakeFailed);
 }
 
-TEST_F(NetworkSessionHandshakeTests, ContractOfferRejectsBareLegacySuccessResponse) {
+TEST_F(NetworkSessionHandshakeTests, ContractOfferIgnoresOrdinarySuccessResponse) {
     using Step = NetworkSession::HandshakeExchangeStep;
     using Context = NetworkSession::HandshakeExchangeContext;
     ASSERT_TRUE(connectSessions({}, {}, false, false));
@@ -1969,10 +2108,11 @@ TEST_F(NetworkSessionHandshakeTests, ContractOfferRejectsBareLegacySuccessRespon
         EXPECT_EQ(code, NetworkError::HandshakeFailed);
         error->set_value(message);
     });
+    const auto codec = std::make_shared<StateTestCodec>();
     clientSession->setHandshakeExchangeHandler([](std::span<const uint8_t>, const Context&) {
-        ADD_FAILURE() << "Legacy response reached the contract verifier";
+        ADD_FAILURE() << "Response without a signed exchange reached the contract verifier";
         return Result<Step>::err(NetworkError::HandshakeFailed, "Missing contract response");
-    }, std::make_shared<StateTestCodec>());
+    }, codec);
     clientSession->setupCallbacks();
     ASSERT_TRUE(clientSession->performHandshake("TestClient", "contract-client", LAUNCH_ID, {}, {}, {1}).success());
 
@@ -1985,8 +2125,13 @@ TEST_F(NetworkSessionHandshakeTests, ContractOfferRejectsBareLegacySuccessRespon
     ASSERT_TRUE(wireResponse.success());
     ASSERT_TRUE(serverConnHandle.send(wireResponse.value).success());
 
+    const auto signedRefusal = codec->encode(SessionProtocolKind::Reply, [](capnp::AnyStruct::Builder body) {
+        body.as<Protocol::HandshakeResponse>().setErrorMessage("Signed admission refused");
+    });
+    ASSERT_TRUE(signedRefusal.success());
+    ASSERT_TRUE(serverConnHandle.send(signedRefusal.value).success());
     ASSERT_EQ(refusal.wait_for(std::chrono::seconds(2)), std::future_status::ready);
-    EXPECT_EQ(refusal.get(), "Peer did not return a contract handshake response");
+    EXPECT_EQ(refusal.get(), "Signed admission refused");
     EXPECT_FALSE(clientSession->isHandshakeComplete());
 }
 
@@ -1999,23 +2144,26 @@ TEST_F(NetworkSessionHandshakeTests, ContractProofCannotReplaceTheOfferedIdentit
     const auto secondResponse = std::make_shared<std::promise<std::string>>();
     auto refusal = secondResponse->get_future();
 
+    const auto codec = std::make_shared<StateTestCodec>();
     serverSession->setHandshakeExchangeHandler([](std::span<const uint8_t> data, const Context&) {
         EXPECT_EQ(data.front(), 1u);
         return Result<Step>::ok({{2}, false});
-    }, std::make_shared<StateTestCodec>());
+    }, codec);
     serverSession->setHandshakeAdmissionCallback([](const Context&) {
         ADD_FAILURE() << "A changed offer reached admission";
         return Result<void>::ok();
     });
     serverSession->setupCallbacks();
 
-    clientConnHandle.setMessageCallback([firstResponse, secondResponse](const std::vector<uint8_t>& data) {
+    clientConnHandle.setMessageCallback([codec, firstResponse, secondResponse](const std::vector<uint8_t>& data) {
         const auto parsed = deserialize(data);
         ASSERT_TRUE(parsed.success());
         capnp::FlatArrayMessageReader reader(parsed.value.asPtr());
-        auto message = Protocol::PlatformMessage::read(reader);
-        ASSERT_TRUE(message.isHandshakeResponse());
-        auto response = message.getHandshakeResponse();
+        const auto decoded = codec->decode(reader);
+        ASSERT_TRUE(decoded.success());
+        ASSERT_TRUE(decoded.value.has_value());
+        ASSERT_EQ(decoded.value->kind, SessionProtocolKind::Reply);
+        const auto response = decoded.value->body.as<Protocol::HandshakeResponse>();
         EXPECT_FALSE(response.getSuccess());
 
         if (response.getContractExchange().size() != 0) {
@@ -2025,23 +2173,22 @@ TEST_F(NetworkSessionHandshakeTests, ContractProofCannotReplaceTheOfferedIdentit
         }
     });
 
-    capnp::MallocMessageBuilder builder;
-    auto request = Protocol::PlatformMessage::init(builder).initHandshake();
-    request.setProtocolVersion(2);
-    request.setClientType("TestClient");
-    request.setClientId("initial-client");
-    request.setLaunchId(kj::arrayPtr(LAUNCH_ID.data(), LAUNCH_ID.size()));
-    uint8_t frame = 1;
-    request.setContractExchange(kj::arrayPtr(&frame, 1));
-    const auto offered = serialize(builder);
+    const auto handshake = [&](const char* clientId, uint8_t exchange) {
+        return codec->encode(SessionProtocolKind::Hello, [&](capnp::AnyStruct::Builder body) {
+            auto request = body.as<Protocol::Handshake>();
+            request.setProtocolVersion(SESSION_PROTOCOL_VERSION);
+            request.setClientType("TestClient");
+            request.setClientId(clientId);
+            request.setLaunchId(kj::arrayPtr(LAUNCH_ID.data(), LAUNCH_ID.size()));
+            request.setContractExchange(kj::arrayPtr(&exchange, 1));
+        });
+    };
+    const auto offered = handshake("initial-client", 1);
     ASSERT_TRUE(offered.success());
     ASSERT_TRUE(clientConnHandle.send(offered.value).success());
     ASSERT_EQ(challenge.wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
-    request.setClientId("replacement-client");
-    frame = 3;
-    request.setContractExchange(kj::arrayPtr(&frame, 1));
-    const auto proof = serialize(builder);
+    const auto proof = handshake("replacement-client", 3);
     ASSERT_TRUE(proof.success());
     ASSERT_TRUE(clientConnHandle.send(proof.value).success());
     ASSERT_EQ(refusal.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -2050,8 +2197,17 @@ TEST_F(NetworkSessionHandshakeTests, ContractProofCannotReplaceTheOfferedIdentit
 }
 
 // Test: Client initiates handshake, server responds automatically
-TEST_F(NetworkSessionHandshakeTests, ClientHandshakeServerAutoResponds) {
-    ASSERT_TRUE(connectSessions());
+TEST_F(NetworkSessionHandshakeTests, OrdinaryHandshakeCompletesWithSignedCodecsConfigured) {
+    ASSERT_TRUE(connectSessions({}, {}, false, false));
+    const auto codec = std::make_shared<StateTestCodec>();
+    const auto rejectUnexpectedExchange = [](std::span<const uint8_t>, const auto&) {
+        ADD_FAILURE() << "Ordinary handshake reached the contract verifier";
+        return Result<NetworkSession::HandshakeExchangeStep>::err(NetworkError::HandshakeFailed);
+    };
+    clientSession->setHandshakeExchangeHandler(rejectUnexpectedExchange, codec);
+    serverSession->setHandshakeExchangeHandler(rejectUnexpectedExchange, codec);
+    serverSession->setupCallbacks();
+    clientSession->setupCallbacks();
 
     // Initiate handshake from client
     auto handshakeResult = clientSession->performHandshake("TestClient", "client-001", LAUNCH_ID);
@@ -2112,7 +2268,7 @@ TEST_F(NetworkSessionHandshakeTests, HandshakeRejectsDifferentCoreDigest) {
 
 TEST_F(NetworkSessionHandshakeTests, HandshakeRejectsUnsupportedProtocolVersion) {
     ASSERT_TRUE(connectSessions({}, {}, true, false));
-    const auto offeredVersion = SESSION_PROTOCOL_VERSION + 2;
+    const auto offeredVersion = SESSION_PROTOCOL_VERSION + 1;
     const auto refused = std::make_shared<std::promise<std::string>>();
     auto refusal = refused->get_future();
     clientConnHandle.setMessageCallback([refused](const std::vector<uint8_t>& data) {
@@ -2168,7 +2324,7 @@ TEST_F(NetworkSessionHandshakeTests, HandshakeRejectsLegacySuccessWithoutRequest
     EXPECT_FALSE(clientSession->isHandshakeComplete());
 }
 
-TEST_F(NetworkSessionHandshakeTests, HandshakeAcceptsLegacyClientWithoutCoreDigestOffer) {
+TEST_F(NetworkSessionHandshakeTests, HandshakeAcceptsOrdinaryClientWithoutCoreDigestOffer) {
     ASSERT_TRUE(connectSessions(std::string(64, 'a')));
     ASSERT_TRUE(clientSession->performHandshake("TestClient", "legacy-client", LAUNCH_ID).success());
 

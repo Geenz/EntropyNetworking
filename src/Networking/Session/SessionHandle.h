@@ -479,7 +479,7 @@ public:
      * @param clientType Type identifier for this client (e.g., "EntropyClient", "CanvasViewer")
      * @param clientId Unique identifier for this client instance
      * @param launchId 16 random bytes minted once per process
-     * @param contractExchange Nonempty initial offer opts into protocol version 2
+     * @param contractExchange Nonempty initial offer uses the signed session handshake
      * @return Result indicating success or failure
      */
     Result<void> performHandshake(const std::string& clientType, const std::string& clientId,

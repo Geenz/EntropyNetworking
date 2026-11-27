@@ -135,6 +135,7 @@ void completeHandshakeClientSide(NetworkSession& session, ChannelRecordingConnec
 
 void completePairedServerHandshake(NetworkSession& session, ChannelRecordingConnection& connection) {
     using Step = NetworkSession::HandshakeExchangeStep;
+    const auto codec = std::make_shared<StateTestCodec>();
     const auto authenticated = std::make_shared<std::promise<void>>();
     auto admission = authenticated->get_future();
     session.setHandshakeExchangeHandler([](std::span<const uint8_t> exchange, const auto&) {
@@ -143,7 +144,7 @@ void completePairedServerHandshake(NetworkSession& session, ChannelRecordingConn
         }
 
         return Result<Step>::ok({{4}, true});
-    }, std::make_shared<StateTestCodec>());
+    }, codec);
     session.setHandshakeAdmissionCallback([](const auto&) {
         return Result<void>::ok();
     });
@@ -152,16 +153,18 @@ void completePairedServerHandshake(NetworkSession& session, ChannelRecordingConn
     });
     session.setupCallbacks();
 
-    capnp::MallocMessageBuilder builder;
-    auto handshake = Protocol::PlatformMessage::init(builder).initHandshake();
-    handshake.setProtocolVersion(2);
-    handshake.setClientType("sdk");
-    handshake.setClientId("contract-client");
-    const std::array<uint8_t, 16> launchId{};
-    handshake.setLaunchId(kj::arrayPtr(launchId.data(), launchId.size()));
     for (const uint8_t exchangeByte : {uint8_t{1}, uint8_t{3}}) {
-        handshake.setContractExchange(kj::arrayPtr(&exchangeByte, 1));
-        connection.deliver(serialize(builder).valueOrThrow());
+        auto handshakeFrame = codec->encode(SessionProtocolKind::Hello, [&](capnp::AnyStruct::Builder body) {
+            auto handshake = body.as<Protocol::Handshake>();
+            handshake.setProtocolVersion(SESSION_PROTOCOL_VERSION);
+            handshake.setClientType("sdk");
+            handshake.setClientId("contract-client");
+            const std::array<uint8_t, 16> launchId{};
+            handshake.setLaunchId(kj::arrayPtr(launchId.data(), launchId.size()));
+            handshake.setContractExchange(kj::arrayPtr(&exchangeByte, 1));
+        });
+        ASSERT_TRUE(handshakeFrame.success());
+        connection.deliver(std::move(handshakeFrame.value));
     }
 
     ASSERT_EQ(admission.wait_for(std::chrono::seconds(2)), std::future_status::ready);
@@ -301,15 +304,15 @@ TEST(NetworkSessionContractSendTests, StateSnapshotBacklogDropsNewestAtByteAndCo
     using Snapshot = NetworkSession::ContractStateSnapshot;
     using Step = NetworkSession::HandshakeExchangeStep;
     const auto handshakeFrame = [](uint8_t exchangeByte) {
-        capnp::MallocMessageBuilder builder;
-        auto handshake = Protocol::PlatformMessage::init(builder).initHandshake();
-        handshake.setProtocolVersion(2);
-        handshake.setClientType("sdk");
-        handshake.setClientId("contract-client");
-        const std::array<uint8_t, 16> launchId{};
-        handshake.setLaunchId(kj::arrayPtr(launchId.data(), launchId.size()));
-        handshake.setContractExchange(kj::arrayPtr(&exchangeByte, 1));
-        return serialize(builder).valueOrThrow();
+        return StateTestCodec().encode(SessionProtocolKind::Hello, [&](capnp::AnyStruct::Builder body) {
+            auto handshake = body.as<Protocol::Handshake>();
+            handshake.setProtocolVersion(SESSION_PROTOCOL_VERSION);
+            handshake.setClientType("sdk");
+            handshake.setClientId("contract-client");
+            const std::array<uint8_t, 16> launchId{};
+            handshake.setLaunchId(kj::arrayPtr(launchId.data(), launchId.size()));
+            handshake.setContractExchange(kj::arrayPtr(&exchangeByte, 1));
+        }).valueOrThrow();
     };
     const auto snapshotFrame = [](uint64_t operationId, size_t payloadSize) {
         const std::vector<uint8_t> payload(payloadSize);
@@ -480,9 +483,11 @@ TEST(NetworkSessionContractSendTests, StateSnapshotsRetainStableFramesAcrossQueu
     ASSERT_TRUE(waitForCount(1));
     connection.deliver(retainedStateFrame(7, 0));
     connection.deliver(retainedStateFrame(8, 0, true));
-    capnp::MallocMessageBuilder heartbeatBuilder;
-    Protocol::PlatformMessage::init(heartbeatBuilder).initHeartbeat().setTimestamp(42);
-    connection.deliver(serialize(heartbeatBuilder).valueOrThrow());
+    auto heartbeat = StateTestCodec().encode(SessionProtocolKind::Heartbeat, [](capnp::AnyStruct::Builder body) {
+        body.as<Protocol::Heartbeat>().setTimestamp(42);
+    });
+    ASSERT_TRUE(heartbeat.success());
+    connection.deliver(std::move(heartbeat.value));
     ASSERT_EQ(heartbeatDelivery.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     EXPECT_EQ(heartbeatDelivery.get(), 42u);
     ASSERT_TRUE(connection.disconnect().success());

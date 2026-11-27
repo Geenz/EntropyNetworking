@@ -4,12 +4,30 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
+#include <Networking/Protocol/FieldOrdinals.h>
 #include <Networking/Protocol/PlatformMessage.h>
 
 #include <capnp/message.h>
 #include <gtest/gtest.h>
 
+#include <optional>
+#include <vector>
+
 using namespace EntropyEngine::Networking::Protocol;
+
+TEST(PlatformWire, FieldOrdinalCountBoundaries) {
+    EXPECT_TRUE(Volary::Networking::assignFieldOrdinals({}).empty());
+
+    std::vector<std::optional<unsigned>> ordinals(65536);
+    ordinals.front() = 65535;
+    ASSERT_TRUE(Volary::Networking::assignFieldOrdinals(ordinals).empty());
+    EXPECT_EQ(ordinals.front(), 65535u);
+    EXPECT_EQ(ordinals[1], 0u);
+    EXPECT_EQ(ordinals.back(), 65534u);
+
+    ordinals.emplace_back();
+    EXPECT_EQ(Volary::Networking::assignFieldOrdinals(ordinals), "more than 65536 wire fields in one record");
+}
 
 TEST(PlatformWire, GeneratedEnumDefaultsAndUnionRoundTrip) {
     capnp::MallocMessageBuilder message;
